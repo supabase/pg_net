@@ -1,9 +1,43 @@
 import time
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
+import psycopg
 
 
 PSYCOPG_CONNSTR = "postgresql+psycopg:///postgres"
+
+DEBUG_BUILD = False
+CURL_VERSION = ""
+CURL_VERSION_INT = 0
+
+
+def inspect_database_state():
+    """
+    Inspect database state:
+    a. Is the postgres build a debug build? Update DEBUG_BUILD global variable accordingly
+    b. if it is a debug build then inspect pg_net.curl_version_hex and update CURL_VERSION accordingly
+    """
+    conn = psycopg.connect("dbname=postgres")
+
+    conn.execute("create extension if not exists pg_net;")
+    conn.commit()
+
+    global CURL_VERSION
+    debug_assertions = conn.execute("SHOW debug_assertions;").fetchone()[0]
+    DEBUG_BUILD = True if debug_assertions == 'on' else False
+
+    global CURL_VERSION
+    global CURL_VERSION_INT
+
+    if DEBUG_BUILD:
+        CURL_VERSION = conn.execute("SHOW pg_net.curl_version_hex;").fetchone()[0]
+        CURL_VERSION_INT = int(CURL_VERSION, 0)
+
+    conn.execute("drop extension if exists pg_net cascade;")
+    conn.commit()
+
+
+inspect_database_state()
 
 
 def http_request(sess, query):
