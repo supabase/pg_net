@@ -76,9 +76,9 @@ typedef struct {
   uint64 requests_consumed;
 } BatchStats;
 
-void net_stats_init(NetStats *stats);
-void batch_stats_record_wait(BatchStats *bs, int64 wait_us);
-void net_stats_flush(NetStats *stats, const BatchStats *bs);
+void  net_stats_init(NetStats *stats);
+void  batch_stats_record_wait(BatchStats *bs, int64 wait_us);
+void  net_stats_flush(NetStats *stats, const BatchStats *bs);
 char *net_stats_to_json(const NetStats *stats, bool worker_up);
 
 // The curl easy handle plus additional data, this acts for both the request and

@@ -24,7 +24,8 @@ static const char *const outcome_names[NET_OUTCOME_COUNT] = {
 };
 
 void net_stats_init(NetStats *stats) {
-  for (int i = 0; i < NET_OUTCOME_COUNT; i++) pg_atomic_init_u64(&stats->responses[i], 0);
+  for (int i = 0; i < NET_OUTCOME_COUNT; i++)
+    pg_atomic_init_u64(&stats->responses[i], 0);
   for (int i = 0; i < NET_QUEUE_WAIT_BUCKETS; i++)
     pg_atomic_init_u64(&stats->queue_wait_buckets[i], 0);
   pg_atomic_init_u64(&stats->batches, 0);
@@ -41,7 +42,8 @@ void batch_stats_record_wait(BatchStats *bs, int64 wait_us) {
   double secs = (double)wait_us / 1000000.0;
 
   int bucket = 0;
-  while (bucket < NET_QUEUE_WAIT_BUCKETS - 1 && secs > net_queue_wait_bounds[bucket]) bucket++;
+  while (bucket < NET_QUEUE_WAIT_BUCKETS - 1 && secs > net_queue_wait_bounds[bucket])
+    bucket++;
 
   bs->queue_wait_buckets[bucket]++;
   bs->queue_wait_sum_us += (uint64)wait_us;
@@ -59,7 +61,8 @@ void net_stats_flush(NetStats *stats, const BatchStats *bs) {
     if (bs->queue_wait_buckets[i])
       pg_atomic_fetch_add_u64(&stats->queue_wait_buckets[i], bs->queue_wait_buckets[i]);
 
-  if (bs->queue_wait_sum_us) pg_atomic_fetch_add_u64(&stats->queue_wait_sum_us, bs->queue_wait_sum_us);
+  if (bs->queue_wait_sum_us)
+    pg_atomic_fetch_add_u64(&stats->queue_wait_sum_us, bs->queue_wait_sum_us);
   if (bs->queue_wait_count) pg_atomic_fetch_add_u64(&stats->queue_wait_count, bs->queue_wait_count);
 }
 
@@ -78,7 +81,8 @@ char *net_stats_to_json(const NetStats *stats, bool worker_up) {
                    "{\"v\":1,\"worker_up\":%d,\"stats_reset\":%.6f,\"worker_starts\":" UINT64_FORMAT
                    ",\"batches\":" UINT64_FORMAT ",\"batches_aborted\":" UINT64_FORMAT
                    ",\"requests_aborted\":" UINT64_FORMAT ",\"responses\":{",
-                   worker_up ? 1 : 0, reset_epoch, pg_atomic_read_u64((pg_atomic_uint64 *)&stats->worker_starts),
+                   worker_up ? 1 : 0, reset_epoch,
+                   pg_atomic_read_u64((pg_atomic_uint64 *)&stats->worker_starts),
                    pg_atomic_read_u64((pg_atomic_uint64 *)&stats->batches),
                    pg_atomic_read_u64((pg_atomic_uint64 *)&stats->batches_aborted),
                    pg_atomic_read_u64((pg_atomic_uint64 *)&stats->requests_aborted));

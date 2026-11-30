@@ -11,10 +11,10 @@
 #include "errors.h"
 #include "event.h"
 
-static SPIPlanPtr del_response_plan     = NULL;
-static SPIPlanPtr del_return_queue_plan = NULL;
+static SPIPlanPtr del_response_plan             = NULL;
+static SPIPlanPtr del_return_queue_plan         = NULL;
 static SPIPlanPtr del_return_queue_created_plan = NULL; // same as above but also returns created
-static SPIPlanPtr ins_response_plan     = NULL;
+static SPIPlanPtr ins_response_plan             = NULL;
 
 static size_t body_cb(void *contents, size_t size, size_t nmemb, void *userp) {
   CurlHandle *handle   = (CurlHandle *)userp;
@@ -224,13 +224,13 @@ uint64 delete_expired_responses(char *ttl, int batch_size) {
 // The created column was added in 0.20.7. The .so can be loaded before ALTER EXTENSION UPDATE
 // runs (or the column can be dropped), so the plan is picked by checking the column per batch.
 uint64 consume_request_queue(const int batch_size, Oid queue_relid) {
-  bool    has_created = get_attnum(queue_relid, "created") != InvalidAttrNumber;
-  SPIPlanPtr *plan    = has_created ? &del_return_queue_created_plan : &del_return_queue_plan;
+  bool        has_created = get_attnum(queue_relid, "created") != InvalidAttrNumber;
+  SPIPlanPtr *plan        = has_created ? &del_return_queue_created_plan : &del_return_queue_plan;
 
   if (*plan == NULL) {
-    *plan = has_created ? prepare_and_save_plan(CONSUME_QUEUE_SQL(", q.created"), 1,
-                                                (Oid[]){INT4OID})
-                        : prepare_and_save_plan(CONSUME_QUEUE_SQL(""), 1, (Oid[]){INT4OID});
+    *plan = has_created
+                ? prepare_and_save_plan(CONSUME_QUEUE_SQL(", q.created"), 1, (Oid[]){INT4OID})
+                : prepare_and_save_plan(CONSUME_QUEUE_SQL(""), 1, (Oid[]){INT4OID});
   }
 
   int ret_code = SPI_execute_plan(*plan, (Datum[]){Int32GetDatum(batch_size)}, NULL, false, 0);
@@ -269,7 +269,7 @@ RequestQueueRow get_request_queue_row(HeapTuple spi_tupval, TupleDesc spi_tupdes
   // 7th column only exists when the plan returned the created column
   NullableDatum created = {.value = (Datum)0, .isnull = true};
   if (spi_tupdesc->natts >= 7) {
-    created.value = SPI_getbinval(spi_tupval, spi_tupdesc, 7, &tupIsNull);
+    created.value  = SPI_getbinval(spi_tupval, spi_tupdesc, 7, &tupIsNull);
     created.isnull = tupIsNull;
   }
 
@@ -331,26 +331,26 @@ NetOutcome insert_rejected_response(CurlHandle *handle) {
 
 static NetOutcome classify(CURLcode rc, long status_code) {
   switch (rc) {
-  case CURLE_OK                 : return status_code >= 500 ? NET_OUTCOME_HTTP_5XX : NET_OUTCOME_SUCCESS;
-  case CURLE_OPERATION_TIMEDOUT : return NET_OUTCOME_TIMEOUT;
-  case CURLE_COULDNT_RESOLVE_HOST:
-  case CURLE_COULDNT_RESOLVE_PROXY: return NET_OUTCOME_DNS_ERROR;
-  case CURLE_COULDNT_CONNECT    : return NET_OUTCOME_CONNECT_ERROR;
-  case CURLE_SSL_CONNECT_ERROR:
+  case CURLE_OK: return status_code >= 500 ? NET_OUTCOME_HTTP_5XX : NET_OUTCOME_SUCCESS;
+  case CURLE_OPERATION_TIMEDOUT      : return NET_OUTCOME_TIMEOUT;
+  case CURLE_COULDNT_RESOLVE_HOST    :
+  case CURLE_COULDNT_RESOLVE_PROXY   : return NET_OUTCOME_DNS_ERROR;
+  case CURLE_COULDNT_CONNECT         : return NET_OUTCOME_CONNECT_ERROR;
+  case CURLE_SSL_CONNECT_ERROR       :
   case CURLE_PEER_FAILED_VERIFICATION:
-  case CURLE_SSL_CERTPROBLEM:
-  case CURLE_SSL_CIPHER:
-  case CURLE_SSL_CACERT_BADFILE:
-  case CURLE_SSL_ISSUER_ERROR   : return NET_OUTCOME_TLS_ERROR;
-  case CURLE_SEND_ERROR:
-  case CURLE_RECV_ERROR:
-  case CURLE_GOT_NOTHING:
-  case CURLE_PARTIAL_FILE:
-  case CURLE_WEIRD_SERVER_REPLY:
-  case CURLE_HTTP2:
-  case CURLE_HTTP2_STREAM:
-  case CURLE_TOO_MANY_REDIRECTS : return NET_OUTCOME_TRANSFER_ERROR;
-  default                       : return NET_OUTCOME_INTERNAL_ERROR;
+  case CURLE_SSL_CERTPROBLEM         :
+  case CURLE_SSL_CIPHER              :
+  case CURLE_SSL_CACERT_BADFILE      :
+  case CURLE_SSL_ISSUER_ERROR        : return NET_OUTCOME_TLS_ERROR;
+  case CURLE_SEND_ERROR              :
+  case CURLE_RECV_ERROR              :
+  case CURLE_GOT_NOTHING             :
+  case CURLE_PARTIAL_FILE            :
+  case CURLE_WEIRD_SERVER_REPLY      :
+  case CURLE_HTTP2                   :
+  case CURLE_HTTP2_STREAM            :
+  case CURLE_TOO_MANY_REDIRECTS      : return NET_OUTCOME_TRANSFER_ERROR;
+  default                            : return NET_OUTCOME_INTERNAL_ERROR;
   }
 }
 

@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 from common import PSYCOPG_CONNSTR
 from common import restart_worker, wait_for_postgres_ready, wait_for_queue_drain
-from common import wait_for_worker_up, wait_until, wakeup_worker
+from common import wait_for_worker_up, wait_until
 
 OUTCOMES = [
     "success",

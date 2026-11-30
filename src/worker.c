@@ -30,18 +30,18 @@ typedef enum {
   WORKER_WAIT_ONE_SECOND,
 } WorkerWait;
 
-static WorkerState *worker_state            = NULL;
-static NetStats    *net_stats               = NULL;
+static WorkerState *worker_state = NULL;
+static NetStats    *net_stats    = NULL;
 
 // Set while a batch transaction is open with consumed requests; if the worker exits in this window
 // the transaction rolls back and the requests will be re-sent.
-static bool   batch_in_flight        = false;
+static bool   batch_in_flight         = false;
 static uint64 batch_inflight_requests = 0;
 
 // dummy storage for the pg_net.stats GUC, the value comes from the show hook
-static char *guc_stats_dummy = NULL;
-static CURLM       *curl_mhandle            = NULL;
-static bool         curl_global_initialized = false;
+static char  *guc_stats_dummy         = NULL;
+static CURLM *curl_mhandle            = NULL;
+static bool   curl_global_initialized = false;
 
 static const int    curl_handle_event_timeout_ms = 1000;
 static const int    net_worker_restart_time_sec  = 1;
@@ -142,7 +142,7 @@ static void wake_at_commit(XactEvent event, __attribute__((unused)) void *arg) {
   // https://www.postgresql.org/docs/17/runtime-config-resource.html#GUC-MAX-PREPARED-TRANSACTIONS
   case XACT_EVENT_PREPARE:
   // abort the callback on rollback
-  case XACT_EVENT_ABORT:
+  case XACT_EVENT_ABORT         :
   case XACT_EVENT_PARALLEL_ABORT: wake_commit_cb_active = false; break;
   default                       : break;
   }
@@ -356,8 +356,8 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
       elog(DEBUG1, "Consumed " UINT64_FORMAT " request rows", requests_consumed);
 
       if (requests_consumed > 0) {
-        batch_in_flight          = true;
-        batch_inflight_requests  = requests_consumed;
+        batch_in_flight               = true;
+        batch_inflight_requests       = requests_consumed;
         batch_stats.requests_consumed = requests_consumed;
 
         TimestampTz dispatch_ts = GetCurrentTimestamp();
