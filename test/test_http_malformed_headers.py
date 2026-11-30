@@ -1,7 +1,13 @@
 from sqlalchemy import text
-from common import collect_response_sync, http_request
+from common import collect_response_sync, http_request, CURL_VERSION, CURL_VERSION_INT, DEBUG_BUILD
+import pytest
 
 
+@pytest.mark.skipif(not DEBUG_BUILD, reason="Test needs access to curl version, only exposed with debug builds")
+@pytest.mark.skipif(
+    CURL_VERSION_INT <= int("0x075400", 0),
+    reason="header parsing behavior changed in curl 0.84.0",
+)
 def test_http_header_missing_value(sess):
     """Check that a `MissingValue: ` header is processed correctly"""
 
@@ -47,6 +53,11 @@ def test_http_header_injection(sess):
     assert "Weird server reply" in response["message"]
 
 
+@pytest.mark.skipif(not DEBUG_BUILD, reason="Test needs access to curl version, only exposed with debug builds")
+@pytest.mark.skipif(
+    CURL_VERSION_INT <= int("0x075400", 0),
+    reason="header parsing behavior changed in curl 0.84.0",
+)
 def test_http_header_spaces(sess):
     """
     Check that a `Spaces In Header Name: This header name contains spaces`
@@ -71,6 +82,11 @@ def test_http_header_spaces(sess):
     assert "Spaces In Header Name" in response["headers"]
 
 
+@pytest.mark.skipif(not DEBUG_BUILD, reason="Test needs access to curl version, only exposed with debug builds")
+@pytest.mark.skipif(
+    CURL_VERSION_INT <= int("0x075400", 0),
+    reason="header parsing behavior changed in curl 0.84.0",
+)
 def test_http_header_non_printable_chars(sess):
     """
     Check that a `NonPrintableChars: NonPrintableChars\\u0001\\u0002`
