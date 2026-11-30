@@ -31,6 +31,15 @@ typedef enum {
 } WorkerWait;
 
 static WorkerState *worker_state            = NULL;
+static NetStats    *net_stats               = NULL;
+
+// Set while a batch transaction is open with consumed requests; if the worker exits in this window
+// the transaction rolls back and the requests will be re-sent.
+static bool   batch_in_flight        = false;
+static uint64 batch_inflight_requests = 0;
+
+// dummy storage for the pg_net.stats GUC, the value comes from the show hook
+static char *guc_stats_dummy = NULL;
 static CURLM       *curl_mhandle            = NULL;
 static bool         curl_global_initialized = false;
 
@@ -176,6 +185,12 @@ static void publish_state(WorkerStatus s) {
 }
 
 static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)) Datum arg) {
+  if (batch_in_flight && net_stats) {
+    pg_atomic_fetch_add_u64(&net_stats->batches_aborted, 1);
+    pg_atomic_fetch_add_u64(&net_stats->requests_aborted, batch_inflight_requests);
+    batch_in_flight = false;
+  }
+
   pg_atomic_write_u32(&worker_state->should_wake,
                       1); // ensure the remaining work will continue since we'll restart
 
@@ -292,6 +307,7 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
   set_curl_mhandle(curl_mhandle);
 
   publish_state(WS_RUNNING);
+  pg_atomic_fetch_add_u64(&net_stats->worker_starts, 1);
 
   // Initial state: we go straight into the outer loop and wait for a wake.
   pgstat_report_activity(STATE_IDLE, NULL);
@@ -313,6 +329,8 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
     uint64 expired_responses = 0;
 
     do {
+      BatchStats batch_stats = {0};
+
       SetCurrentStatementStartTimestamp();
       StartTransactionCommand();
       PushActiveSnapshot(GetTransactionSnapshot());
@@ -333,11 +351,17 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
 
       elog(DEBUG1, "Deleted " UINT64_FORMAT " expired rows", expired_responses);
 
-      requests_consumed = consume_request_queue(guc_batch_size);
+      requests_consumed = consume_request_queue(guc_batch_size, ext_table_oids[0]);
 
       elog(DEBUG1, "Consumed " UINT64_FORMAT " request rows", requests_consumed);
 
       if (requests_consumed > 0) {
+        batch_in_flight          = true;
+        batch_inflight_requests  = requests_consumed;
+        batch_stats.requests_consumed = requests_consumed;
+
+        TimestampTz dispatch_ts = GetCurrentTimestamp();
+
         CurlHandle *handles = palloc(mul_size(sizeof(CurlHandle), requests_consumed));
 
         // insert_rejected_response() runs SPI, which resets SPI_tuptable, so keep our own pointer
@@ -347,11 +371,16 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
         // initialize curl handles
         int running_handles = 0;
         for (size_t j = 0; j < requests_consumed; j++) {
-          init_curl_handle(&handles[j],
-                           get_request_queue_row(queue_rows->vals[j], queue_rows->tupdesc));
+          RequestQueueRow row = get_request_queue_row(queue_rows->vals[j], queue_rows->tupdesc);
+
+          if (!row.created.isnull)
+            batch_stats_record_wait(&batch_stats,
+                                    dispatch_ts - DatumGetTimestampTz(row.created.value));
+
+          init_curl_handle(&handles[j], row);
 
           if (handles[j].rejected_reason) {
-            insert_rejected_response(&handles[j]);
+            batch_stats.responses[insert_rejected_response(&handles[j])]++;
             continue;
           }
 
@@ -404,7 +433,7 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
             if (msg->msg == CURLMSG_DONE) {
               CurlHandle *handle = NULL;
               EREPORT_CURL_GETINFO(msg->easy_handle, CURLINFO_PRIVATE, &handle);
-              insert_response(handle, msg->data.result);
+              batch_stats.responses[insert_response(handle, msg->data.result)]++;
             } else {
               ereport(ERROR, errmsg("curl_multi_info_read(), CURLMsg=%d\n", msg->msg));
             }
@@ -434,6 +463,10 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
 
       PopActiveSnapshot();
       CommitTransactionCommand();
+
+      // Only now are the outcomes final, an aborted batch is retried and must not be counted
+      net_stats_flush(net_stats, &batch_stats);
+      batch_in_flight = false;
 
       // Background workers that modify tables must flush their pending
       // pgstat counters themselves. Regular user backends do this
@@ -502,7 +535,7 @@ static bool check_ttl(char **newval, __attribute__((unused)) void **extra,
 }
 
 static Size net_memsize(void) {
-  return MAXALIGN(sizeof(WorkerState));
+  return add_size(MAXALIGN(sizeof(WorkerState)), MAXALIGN(sizeof(NetStats)));
 }
 
 #if PG15_GTE
@@ -531,7 +564,43 @@ static void net_shmem_startup(void) {
     ConditionVariableInit(&worker_state->cv);
   }
 
+  net_stats = ShmemInitStruct("pg_net stats", sizeof(NetStats), &found);
+
+  if (!found) {
+    MemSet(net_stats, 0, sizeof(NetStats));
+    net_stats_init(net_stats);
+  }
+
   LWLockRelease(AddinShmemInitLock);
+}
+
+// Show hook for pg_net.stats. Safe to call when shared memory isn't attached.
+static const char *show_stats(void) {
+  if (net_stats == NULL || worker_state == NULL) return "";
+
+  bool worker_up = pg_atomic_read_u32(&worker_state->status) == WS_RUNNING;
+
+  return net_stats_to_json(net_stats, worker_up);
+}
+
+// Reject any attempt to set pg_net.stats, only the boot value is accepted
+static bool check_stats(__attribute__((unused)) char **newval, __attribute__((unused)) void **extra,
+                        GucSource source) {
+  if (source == PGC_S_DEFAULT) return true;
+
+  GUC_check_errmsg("parameter \"pg_net.stats\" cannot be changed");
+  return false;
+}
+
+PG_FUNCTION_INFO_V1(stats_fn);
+Datum stats_fn(__attribute__((unused)) PG_FUNCTION_ARGS) {
+  if (net_stats == NULL || worker_state == NULL) PG_RETURN_NULL();
+
+  bool worker_up = pg_atomic_read_u32(&worker_state->status) == WS_RUNNING;
+
+  char *json = net_stats_to_json(net_stats, worker_up);
+
+  PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(json)));
 }
 
 void _PG_init(void) {
@@ -579,6 +648,12 @@ void _PG_init(void) {
   DefineCustomStringVariable("pg_net.database_name", "Database where the worker will connect to",
                              NULL, &guc_database_name, "postgres", PGC_SU_BACKEND, 0, NULL, NULL,
                              NULL);
+
+  DefineCustomStringVariable("pg_net.stats", "JSON snapshot of the pg_net SLI counters", NULL,
+                             &guc_stats_dummy, "", PGC_SUSET,
+                             GUC_NO_SHOW_ALL | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE |
+                                 GUC_DISALLOW_IN_FILE | GUC_SUPERUSER_ONLY,
+                             check_stats, NULL, show_stats);
 
   DefineCustomStringVariable("pg_net.username", "Connection user for the worker", NULL,
                              &guc_username, NULL, PGC_SU_BACKEND, 0, NULL, NULL, NULL);
