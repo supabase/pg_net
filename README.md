@@ -15,6 +15,7 @@ Requires libcurl >= 7.83. Compatible with PostgreSQL > = 14.
 - [Technical Explanation](#technical-explanation)
 - [Installation](#installation)
 - [Configuration](#extension-configuration)
+- [Observability](#observability)
 - [Requests API](#requests-api)
     - Monitoring requests
     - GET requests
@@ -178,6 +179,60 @@ grant alter system on parameter pg_net.batch_size to <role>;
 ```
 
 To allow regular users to update `pg_net` settings.
+
+---
+
+# Observability
+
+The worker keeps counters in shared memory. They are readable through the `pg_net.stats` setting (superusers and members of `pg_read_all_settings` on PostgreSQL 15 and later) and through `net.stats()` (execute is revoked from `public`). Both return the same JSON:
+
+```sql
+select current_setting('pg_net.stats', true)::jsonb;
+select net.stats();
+```
+
+```json
+{
+  "v": 1,
+  "worker_up": 1,
+  "stats_reset": 1796069834.074143,
+  "worker_starts": 1,
+  "batches": 12,
+  "batches_aborted": 0,
+  "requests_aborted": 0,
+  "responses": {"success": 100, "http_5xx": 2, "timeout": 1, "dns_error": 0, "connect_error": 0,
+                "tls_error": 0, "transfer_error": 0, "internal_error": 0, "rejected": 0},
+  "queue_wait": {"buckets": {"0.1": 90, "0.25": 95, "0.5": 98, "1": 100, "2.5": 100, "5": 103,
+                             "10": 103, "30": 103, "60": 103, "300": 103, "+Inf": 103},
+                 "sum_seconds": 12.5, "count": 103}
+}
+```
+
+`pg_net.stats` is a read-only setting that lives in the shared library, so it is still readable when the extension is not created in the database. It returns an empty string if the library is loaded without its shared memory.
+
+All counters are cumulative since the last postmaster start. They survive `net.worker_restart()` and worker crashes, and reset when the postmaster restarts (`stats_reset` is the unix time of that reset), which `rate()` and `increase()` handle. Use `worker_starts` to see worker restarts.
+
+**Response outcomes** count one per request, when its batch commits:
+
+| Outcome | Meaning |
+|---|---|
+| `success` | The request was sent and a response with status below 500 came back. A 4xx counts as delivered. |
+| `http_5xx` | The request was sent and the target answered with status 500 or above. Tracked apart from `success` because it is the target's fault. |
+| `timeout` | The request hit its `timeout_milliseconds`. |
+| `dns_error` | The host or proxy could not be resolved. |
+| `connect_error` | The connection could not be established. |
+| `tls_error` | TLS handshake, certificate or cipher failure. |
+| `transfer_error` | The connection broke while sending or receiving, an empty or malformed reply, HTTP/2 errors, or too many redirects. |
+| `internal_error` | Any other libcurl error. |
+| `rejected` | The request was rejected before being sent, for example a `timeout_milliseconds` outside `1..pg_net.max_timeout_ms` or a header with a CR or LF. |
+
+**Batches.** The worker handles each batch in one transaction, and a batch that fails is rolled back and sent again. Counters are only updated after the batch commits, so a retried request is not counted twice. `batches_aborted` and `requests_aborted` count batches that were in flight when the worker exited and the requests in them. Because the queue and response tables are unlogged, requests in a batch that was lost to crash recovery are not counted at all.
+
+**Queue wait** is the time from enqueue to dispatch, as a histogram in seconds. Bucket values are cumulative (`le` semantics) and `count` equals the `+Inf` bucket. The enqueue time comes from `net.http_request_queue.created`, which defaults to `clock_timestamp()` so that a long enqueuing transaction does not inflate the wait. Rows queued before the upgrade have a NULL `created` and are not observed.
+
+## Upgrading
+
+Version 0.20.7 adds the nullable `created` column to `net.http_request_queue`. The upgrade script adds it without a default first and sets the default afterwards, so the table is not rewritten. `ALTER TABLE` takes an `ACCESS EXCLUSIVE` lock on the queue, and it waits for the worker to finish its current batch, which can take up to `pg_net.max_timeout_ms`. Other sessions that touch the queue queue up behind that lock request, so run `ALTER EXTENSION pg_net UPDATE` at a quiet moment. The new library works with the old schema (queue wait is not recorded until the column exists), so the library can be deployed before the extension update.
 
 # Requests API
 
