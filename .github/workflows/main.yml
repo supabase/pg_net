@@ -63,6 +63,10 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Coverage
+        # lets pg_net trust the test CA, so the HTTP/2 tests in test/test_http_retry.py run
+        # instead of being skipped
+        env:
+          PG_NET_TEST_CAINFO: ${{ github.workspace }}/test/certs/ca.pem
         run: nix-shell --argstr pgVersion "${{ matrix.pg-version }}" --arg cassert false --run "xpg -v ${{ matrix.pg-version }} coverage"
 
       - name: Send coverage to Coveralls
