@@ -43,6 +43,13 @@ static const size_t total_extension_tables       = 2;
 
 static char *guc_ttl;
 static int   guc_batch_size;
+
+static const struct config_enum_entry retry_policy_options[] = {
+  {"off", RETRY_POLICY_OFF, false},
+  {"idempotent", RETRY_POLICY_IDEMPOTENT, false},
+  {"always", RETRY_POLICY_ALWAYS, false},
+  {NULL, 0, false},
+};
 static char *guc_database_name;
 static char *guc_username;
 
@@ -276,8 +283,10 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
 
   elog(INFO,
        "pg_net worker started with a config of: pg_net.ttl=%s, pg_net.batch_size=%d, "
-       "pg_net.username=%s, pg_net.database_name=%s",
-       guc_ttl, guc_batch_size, guc_username, guc_database_name);
+       "pg_net.username=%s, pg_net.database_name=%s, pg_net.retry_policy=%s, "
+       "pg_net.max_retries=%d",
+       guc_ttl, guc_batch_size, guc_username, guc_database_name,
+       retry_policy_options[guc_retry_policy].name, guc_max_retries);
 
   int curl_ret = curl_global_init(CURL_GLOBAL_ALL);
   if (curl_ret != CURLE_OK)
@@ -402,9 +411,22 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
           int      msgs_left = 0;
           while ((msg = curl_multi_info_read(curl_mhandle, &msgs_left))) {
             if (msg->msg == CURLMSG_DONE) {
-              CurlHandle *handle = NULL;
-              EREPORT_CURL_GETINFO(msg->easy_handle, CURLINFO_PRIVATE, &handle);
-              insert_response(handle, msg->data.result);
+              // msg is no longer valid once its easy handle is removed
+              CURL       *ez_handle = msg->easy_handle;
+              CURLcode    result    = msg->data.result;
+              CurlHandle *handle    = NULL;
+              EREPORT_CURL_GETINFO(ez_handle, CURLINFO_PRIVATE, &handle);
+
+              if (result != CURLE_OK && should_retry(handle, result)) {
+                EREPORT_MULTI(curl_multi_remove_handle(curl_mhandle, ez_handle));
+                prepare_retry(handle);
+                EREPORT_MULTI(curl_multi_add_handle(curl_mhandle, ez_handle));
+                // libcurl counts it from the next curl_multi_socket_action() call on, until then
+                // count it here so the loop keeps running
+                running_handles++;
+              } else {
+                insert_response(handle, result);
+              }
             } else {
               ereport(ERROR, errmsg("curl_multi_info_read(), CURLMsg=%d\n", msg->msg));
             }
@@ -575,6 +597,20 @@ void _PG_init(void) {
   DefineCustomIntVariable(
       "pg_net.max_timeout_ms", "upper bound for the timeout_milliseconds of a request", NULL,
       &guc_max_timeout_ms, DEFAULT_MAX_TIMEOUT_MS, 1, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
+
+  DefineCustomEnumVariable(
+      "pg_net.retry_policy",
+      "which requests are retried when the server closes a reused connection before responding",
+      "off: none; idempotent: GET, DELETE and requests with an Idempotency-Key header; always: "
+      "every request, which can deliver a request twice",
+      &guc_retry_policy, RETRY_POLICY_IDEMPOTENT, retry_policy_options, PGC_SIGHUP, 0, NULL, NULL,
+      NULL);
+
+  DefineCustomIntVariable("pg_net.max_retries",
+                          "how many times a request is retried when the server closes a reused "
+                          "connection before responding",
+                          NULL, &guc_max_retries, DEFAULT_MAX_RETRIES, 0, MAX_MAX_RETRIES,
+                          PGC_SIGHUP, 0, NULL, NULL, NULL);
 
   DefineCustomStringVariable("pg_net.database_name", "Database where the worker will connect to",
                              NULL, &guc_database_name, "postgres", PGC_SU_BACKEND, 0, NULL, NULL,

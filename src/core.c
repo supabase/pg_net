@@ -69,11 +69,16 @@ static struct curl_slist *pg_text_array_to_slist(ArrayType *array, struct curl_s
 }
 
 int guc_max_timeout_ms = DEFAULT_MAX_TIMEOUT_MS;
+int guc_retry_policy   = RETRY_POLICY_IDEMPOTENT;
+int guc_max_retries    = DEFAULT_MAX_RETRIES;
 
 void init_curl_handle(CurlHandle *handle, RequestQueueRow row) {
-  handle->id        = row.id;
-  handle->body      = makeStringInfo();
-  handle->ez_handle = curl_easy_init();
+  handle->id         = row.id;
+  handle->body       = makeStringInfo();
+  handle->ez_handle  = curl_easy_init();
+  handle->retries    = 0;
+  handle->elapsed_ms = 0;
+  handle->retry_note = NULL;
 
   // libcurl treats a 0 timeout as no timeout, and a request that never finishes blocks the batch
   // loop forever. Requests outside the bound are not sent, they get an error response instead. The
@@ -140,6 +145,12 @@ void init_curl_handle(CurlHandle *handle, RequestQueueRow row) {
   EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_TIMEOUT_MS, (long)handle->timeout_milliseconds);
   EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_PRIVATE, handle);
   EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_FOLLOWLOCATION, (long)true);
+  // Test-only: lets the test suite trust its own CA (test/certs/ca.pem) for HTTPS and HTTP/2
+  // tests. libcurl ignores SSL_CERT_FILE and similar variables, and the tests can't change the
+  // server's trust store. Unset in normal use.
+  const char *test_cainfo = getenv("PG_NET_TEST_CAINFO");
+  if (test_cainfo && test_cainfo[0] != '\0')
+    EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_CAINFO, test_cainfo);
   if (LOG_MIN_MESSAGES <= DEBUG2) EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_VERBOSE, 1L);
 #if LIBCURL_VERSION_NUM >= 0x075500 /* libcurl 7.85.0 */
   EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_PROTOCOLS_STR, "http,https");
@@ -311,6 +322,106 @@ void insert_rejected_response(CurlHandle *handle) {
   execute_insert_response(vals, nulls);
 }
 
+// libcurl errors for a connection that broke while the request was in flight. On HTTP/2,
+// libcurl >= 8.7.0 reports a connection the server closed with the stream still open as
+// CURLE_HTTP2 ("Error in the HTTP2 framing layer"), and doesn't retry it, older versions reported
+// CURLE_RECV_ERROR and retried it themselves.
+static bool is_connection_error(CURLcode curl_return_code) {
+  switch (curl_return_code) {
+  case CURLE_HTTP2:
+  case CURLE_RECV_ERROR:
+  case CURLE_SEND_ERROR:
+  case CURLE_GOT_NOTHING: return true;
+  default               : return false;
+  }
+}
+
+// Whether the request failed because the server closed a pooled connection just as it was
+// reused: the request went on a reused connection and nothing at all came back. A server closes
+// idle connections when its keep-alive timeout fires, and that can happen while a request is on
+// its way. It's a race no client can avoid, so this failure is the one worth retrying.
+static bool is_stale_connection_failure(CurlHandle *handle, CURLcode curl_return_code) {
+  if (!is_connection_error(curl_return_code)) return false;
+
+  long       new_connections = -1;
+  long       header_bytes    = -1;
+  curl_off_t body_bytes      = -1;
+  EREPORT_CURL_GETINFO(handle->ez_handle, CURLINFO_NUM_CONNECTS, &new_connections);
+  EREPORT_CURL_GETINFO(handle->ez_handle, CURLINFO_HEADER_SIZE, &header_bytes);
+  EREPORT_CURL_GETINFO(handle->ez_handle, CURLINFO_SIZE_DOWNLOAD_T, &body_bytes);
+
+  return new_connections == 0 && header_bytes == 0 && body_bytes == 0;
+}
+
+// GET and DELETE are idempotent, sending them twice has the same effect as sending them once
+static bool is_idempotent_method(const char *method) {
+  return strcasecmp(method, "GET") == 0 || strcasecmp(method, "DELETE") == 0;
+}
+
+// A request with an Idempotency-Key header lets the receiver detect a duplicate
+static bool has_idempotency_key(CurlHandle *handle) {
+  static const char name[] = "idempotency-key:"; // headers are "name: value"
+  for (struct curl_slist *header = handle->request_headers; header; header = header->next) {
+    if (pg_strncasecmp(header->data, name, sizeof(name) - 1) == 0) return true;
+  }
+  return false;
+}
+
+// Decides whether a failed request is sent again on a new connection, see pg_net.retry_policy.
+//
+// Only failures on a reused connection with no response are retried. The server may still have
+// processed the request before closing the connection, so a retry can deliver it twice. That's
+// why the default policy only retries requests that are safe to repeat.
+//
+// When such a failure isn't retried, the reason is kept in handle->retry_note for the error_msg.
+bool should_retry(CurlHandle *handle, CURLcode curl_return_code) {
+  curl_off_t attempt_us = 0;
+  EREPORT_CURL_GETINFO(handle->ez_handle, CURLINFO_TOTAL_TIME_T, &attempt_us);
+  handle->elapsed_ms += (long)(attempt_us / 1000);
+
+  if (!is_stale_connection_failure(handle, curl_return_code)) return false;
+
+  long remaining_ms = handle->timeout_milliseconds - handle->elapsed_ms;
+
+  if (guc_retry_policy == RETRY_POLICY_OFF)
+    handle->retry_note = pstrdup("pg_net.retry_policy is off");
+  else if (guc_retry_policy == RETRY_POLICY_IDEMPOTENT && !is_idempotent_method(handle->method) &&
+           !has_idempotency_key(handle))
+    handle->retry_note =
+        psprintf("a %s without an Idempotency-Key header may have been processed already, and "
+                 "pg_net.retry_policy is idempotent",
+                 handle->method);
+  else if (handle->retries >= guc_max_retries)
+    handle->retry_note = psprintf("pg_net.max_retries is %d", guc_max_retries);
+  else if (remaining_ms < 1)
+    handle->retry_note = pstrdup("the request's timeout was reached");
+
+  if (handle->retry_note) {
+    ereport(LOG, errmsg("pg_net: request " INT64_FORMAT
+                        " failed on a reused connection (%s) and was not retried: %s",
+                        handle->id, curl_easy_strerror(curl_return_code), handle->retry_note));
+    return false;
+  }
+
+  ereport(LOG, errmsg("pg_net: request " INT64_FORMAT
+                      " failed on a reused connection (%s), retrying on a new connection (retry "
+                      "%d of %d)",
+                      handle->id, curl_easy_strerror(curl_return_code), handle->retries + 1,
+                      guc_max_retries));
+  return true;
+}
+
+// Readies a handle that should_retry() accepted to be added to the multi handle again. The
+// handle keeps its options, the retry gets a new connection, and it gets what's left of the
+// request's timeout, so retries never extend it.
+void prepare_retry(CurlHandle *handle) {
+  handle->retries++;
+  resetStringInfo(handle->body);
+  EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_TIMEOUT_MS,
+                      handle->timeout_milliseconds - handle->elapsed_ms);
+  EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_FRESH_CONNECT, 1L);
+}
+
 void insert_response(CurlHandle *handle, CURLcode curl_return_code) {
   enum { nparams = response_nparams };
   Datum vals[nparams];
@@ -361,7 +472,12 @@ void insert_response(CurlHandle *handle, CURLcode curl_return_code) {
     } else {
       const char *error_msg = curl_easy_strerror(curl_return_code);
 
-      if (error_msg) {
+      if (error_msg && handle->retry_note) {
+        vals[6]  = CStringGetTextDatum(psprintf("%s (the server closed a reused connection before "
+                                                 "responding; not retried: %s)",
+                                                error_msg, handle->retry_note));
+        nulls[6] = ' ';
+      } else if (error_msg) {
         vals[6]  = CStringGetTextDatum(error_msg);
         nulls[6] = ' ';
       }
@@ -376,6 +492,7 @@ void pfree_handle(CurlHandle *handle) {
   pfree(handle->method);
   if (handle->req_body) pfree(handle->req_body);
   if (handle->rejected_reason) pfree(handle->rejected_reason);
+  if (handle->retry_note) pfree(handle->retry_note);
 
   if (handle->body) destroyStringInfo(handle->body);
 
