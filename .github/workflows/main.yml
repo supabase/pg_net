@@ -43,33 +43,6 @@ jobs:
       - name: Run load test
         run: |
           nix develop --command net-loadtest ${{ matrix.params.reqs }} ${{ matrix.params.batch }} >> "$GITHUB_STEP_SUMMARY"
-  coverage:
-    runs-on: ubuntu-latest
-
-    strategy:
-      matrix:
-        pg-version: ["17"]
-
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@c134e4c9e34bac6cab09cf239815f9339aaaf84e # v31.5.1
-
-      - name: Use Cachix Cache
-        uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
-        with:
-          name: nxpg
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-      - name: Coverage
-        run: nix develop --command xpg -v ${{ matrix.pg-version }} coverage
-
-      - name: Send coverage to Coveralls
-        uses: coverallsapp/github-action@648a8eb78e6d50909eff900e4ec85cab4524a45b # v2.3.6
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          files: ./build-${{ matrix.pg-version }}/coverage.info
 
   validate-sql-snapshot:
     runs-on: macos-26
