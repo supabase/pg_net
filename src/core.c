@@ -69,8 +69,6 @@ static struct curl_slist *pg_text_array_to_slist(ArrayType *array, struct curl_s
 }
 
 int guc_max_timeout_ms = DEFAULT_MAX_TIMEOUT_MS;
-int guc_retry_policy   = RETRY_POLICY_IDEMPOTENT;
-int guc_max_retries    = DEFAULT_MAX_RETRIES;
 
 void init_curl_handle(CurlHandle *handle, RequestQueueRow row) {
   handle->id         = row.id;
@@ -145,12 +143,16 @@ void init_curl_handle(CurlHandle *handle, RequestQueueRow row) {
   EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_TIMEOUT_MS, (long)handle->timeout_milliseconds);
   EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_PRIVATE, handle);
   EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_FOLLOWLOCATION, (long)true);
-  // Test-only: lets the test suite trust its own CA (test/certs/ca.pem) for HTTPS and HTTP/2
-  // tests. libcurl ignores SSL_CERT_FILE and similar variables, and the tests can't change the
-  // server's trust store. Unset in normal use.
-  const char *test_cainfo = getenv("PG_NET_TEST_CAINFO");
-  if (test_cainfo && test_cainfo[0] != '\0')
-    EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_CAINFO, test_cainfo);
+  // Test-only: speak HTTP/2 over plain TCP ("h2c" with prior knowledge) to the test suite's
+  // HTTP/2 server, so its tests don't need TLS. pg_net only gets HTTP/2 through TLS ALPN, and
+  // other test servers only speak HTTP/1.1, so only URLs on h2c.localhost are affected. Unset in
+  // normal use.
+  static const char h2c_test_url_prefix[] = "http://h2c.localhost:";
+  const char       *test_h2c              = getenv("PG_NET_TEST_H2C");
+  if (test_h2c && test_h2c[0] != '\0' &&
+      strncmp(handle->url, h2c_test_url_prefix, sizeof(h2c_test_url_prefix) - 1) == 0)
+    EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_HTTP_VERSION,
+                        (long)CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE);
   if (LOG_MIN_MESSAGES <= DEBUG2) EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_VERBOSE, 1L);
 #if LIBCURL_VERSION_NUM >= 0x075500 /* libcurl 7.85.0 */
   EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_PROTOCOLS_STR, "http,https");
@@ -353,25 +355,12 @@ static bool is_stale_connection_failure(CurlHandle *handle, CURLcode curl_return
   return new_connections == 0 && header_bytes == 0 && body_bytes == 0;
 }
 
-// GET and DELETE are idempotent, sending them twice has the same effect as sending them once
-static bool is_idempotent_method(const char *method) {
-  return strcasecmp(method, "GET") == 0 || strcasecmp(method, "DELETE") == 0;
-}
-
-// A request with an Idempotency-Key header lets the receiver detect a duplicate
-static bool has_idempotency_key(CurlHandle *handle) {
-  static const char name[] = "idempotency-key:"; // headers are "name: value"
-  for (struct curl_slist *header = handle->request_headers; header; header = header->next) {
-    if (pg_strncasecmp(header->data, name, sizeof(name) - 1) == 0) return true;
-  }
-  return false;
-}
-
-// Decides whether a failed request is sent again on a new connection, see pg_net.retry_policy.
+// Decides whether a failed request is sent again, like libcurl's own retry before 8.7.0.
 //
 // Only failures on a reused connection with no response are retried. The server may still have
-// processed the request before closing the connection, so a retry can deliver it twice. That's
-// why the default policy only retries requests that are safe to repeat.
+// processed the request before closing the connection, so a retry can deliver it twice. Every
+// method is retried anyway: that's what libcurl did before 8.7.0 and still does on HTTP/1.1, and
+// pg_net behaves the same whichever libcurl version it runs on.
 //
 // When such a failure isn't retried, the reason is kept in handle->retry_note for the error_msg.
 bool should_retry(CurlHandle *handle, CURLcode curl_return_code) {
@@ -383,16 +372,8 @@ bool should_retry(CurlHandle *handle, CURLcode curl_return_code) {
 
   long remaining_ms = handle->timeout_milliseconds - handle->elapsed_ms;
 
-  if (guc_retry_policy == RETRY_POLICY_OFF)
-    handle->retry_note = pstrdup("pg_net.retry_policy is off");
-  else if (guc_retry_policy == RETRY_POLICY_IDEMPOTENT && !is_idempotent_method(handle->method) &&
-           !has_idempotency_key(handle))
-    handle->retry_note =
-        psprintf("a %s without an Idempotency-Key header may have been processed already, and "
-                 "pg_net.retry_policy is idempotent",
-                 handle->method);
-  else if (handle->retries >= guc_max_retries)
-    handle->retry_note = psprintf("pg_net.max_retries is %d", guc_max_retries);
+  if (handle->retries >= MAX_RETRIES)
+    handle->retry_note = psprintf("it was already retried %d times", MAX_RETRIES);
   else if (remaining_ms < 1)
     handle->retry_note = pstrdup("the request's timeout was reached");
 
@@ -404,22 +385,22 @@ bool should_retry(CurlHandle *handle, CURLcode curl_return_code) {
   }
 
   ereport(LOG, errmsg("pg_net: request " INT64_FORMAT
-                      " failed on a reused connection (%s), retrying on a new connection (retry "
-                      "%d of %d)",
+                      " failed on a reused connection (%s), retrying (retry %d of %d)",
                       handle->id, curl_easy_strerror(curl_return_code), handle->retries + 1,
-                      guc_max_retries));
+                      MAX_RETRIES));
   return true;
 }
 
 // Readies a handle that should_retry() accepted to be added to the multi handle again. The
-// handle keeps its options, the retry gets a new connection, and it gets what's left of the
-// request's timeout, so retries never extend it.
+// handle keeps its options, and it gets what's left of the request's timeout, so retries never
+// extend it. Like libcurl's own retry, it doesn't force a new connection: if the pool holds
+// other connections the server closed, the retry may find one of them, and fail the same way,
+// until it opens a new one or runs out of retries.
 void prepare_retry(CurlHandle *handle) {
   handle->retries++;
   resetStringInfo(handle->body);
   EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_TIMEOUT_MS,
                       handle->timeout_milliseconds - handle->elapsed_ms);
-  EREPORT_CURL_SETOPT(handle->ez_handle, CURLOPT_FRESH_CONNECT, 1L);
 }
 
 void insert_response(CurlHandle *handle, CURLcode curl_return_code) {
