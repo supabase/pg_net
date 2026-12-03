@@ -79,5 +79,8 @@ pkgs.mkShell {
   ];
   shellHook = ''
     export HISTFILE=.history
+    # lets pg_net speak HTTP/2 over plain TCP to the test suite's HTTP/2 server, so
+    # test/test_http_retry.py runs instead of being skipped
+    export PG_NET_TEST_H2C=1
   '';
 }
