@@ -64,10 +64,10 @@ $ xpg -v 15 test
 
 This will spawn a local db and an nginx server for testing.
 
-The HTTP/2 tests in `test/test_http_retry.py` use a TLS server, so pg_net has to trust the test CA in `test/certs/ca.pem`. libcurl ignores `SSL_CERT_FILE` and similar variables, so pg_net reads a test-only `PG_NET_TEST_CAINFO` variable instead. Without it those tests are skipped:
+The HTTP/2 tests in `test/test_http_retry.py` use a cleartext HTTP/2 server. pg_net only gets HTTP/2 through TLS, so those tests need Postgres started with the test-only `PG_NET_TEST_H2C` variable, which makes pg_net use HTTP/2 over plain TCP. Without it those tests are skipped:
 
 ```bash
-$ PG_NET_TEST_CAINFO=$PWD/test/certs/ca.pem xpg test
+$ PG_NET_TEST_H2C=1 xpg test
 ```
 
 To run a single test , set `PYTEST_ARGS` to `-k test_function_name`. For example:

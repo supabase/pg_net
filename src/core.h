@@ -6,20 +6,9 @@
 // pg_net.max_timeout_ms
 extern int guc_max_timeout_ms;
 
-// Which requests are retried when the server closes a reused connection before responding
-typedef enum {
-  RETRY_POLICY_OFF,
-  RETRY_POLICY_IDEMPOTENT, // GET, DELETE, and requests with an Idempotency-Key header
-  RETRY_POLICY_ALWAYS,
-} RetryPolicy;
-
-#define DEFAULT_MAX_RETRIES 1
-#define MAX_MAX_RETRIES 10
-
-// pg_net.retry_policy
-extern int guc_retry_policy;
-// pg_net.max_retries
-extern int guc_max_retries;
+// How many times a request is retried when the server closes a reused connection before
+// responding. The same limit as libcurl's CONN_MAX_RETRIES, see lib/transfer.c.
+#define MAX_RETRIES 5
 
 typedef enum {
   WS_NOT_YET = 1,
