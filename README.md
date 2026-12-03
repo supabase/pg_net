@@ -435,20 +435,6 @@ SELECT cron.schedule(
 );
 ```
 
-## Automatic retries
-
-pg_net keeps connections open between requests and reuses them. A server can close an idle connection just as pg_net sends the next request on it, for example when its keep-alive timeout fires. No client can avoid this race. Over HTTP/2 with libcurl 8.7.0 or later, the request then fails with `Error in the HTTP2 framing layer`.
-
-pg_net sends such a request again when all of these hold:
-
-- the request was sent on a reused connection and no part of a response arrived
-- it has been retried fewer than 5 times, the same limit libcurl uses for its own retries
-- its `timeout_milliseconds` hasn't run out. Retries share the request's timeout, they don't extend it.
-
-Every method is retried, a `POST` included, so pg_net behaves the same whichever libcurl version it runs on: libcurl before 8.7.0 sent such a request again itself, and newer versions on HTTP/2 stopped doing so. The server may have processed the request before it closed the connection, so a retry can deliver a request twice. Make receivers tolerate duplicates, for example with an idempotency key. If a request fails again after its retries, its `error_msg` says why it wasn't retried, e.g. `Error in the HTTP2 framing layer (the server closed a reused connection before responding; not retried: it was already retried 5 times)`. Every retry, and every such request that wasn't retried, is also logged at `LOG` level.
-
-Over HTTP/1.1, and with libcurl before 8.7.0, libcurl itself sends such a request again, up to 5 times and whatever the method, before pg_net sees it fail.
-
 ## Retrying failed requests
 
 Every request made is logged within the net._http_response table. To identify failed requests, you can execute a query on the table, filtering for requests where the status code is 500 or higher.
