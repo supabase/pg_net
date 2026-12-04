@@ -2,12 +2,12 @@
 A minimal HTTP/2 server which reproduces the following race condition:
 
 1. pg_net sends a request which establishes a new connection.
-2. After some time the server notices the idle connection and tries
-   to close it by sending a GOAWAY frame and a FIN message.
+2. After some time an L4 load balancer notices the idle connection
+   and tries to close it by sending a FIN message.
 3. In parallel with #2, pg_net tries to send another request by reusing
    the connection established in #1 because we have connection pooling
    enabled.
-4. pg_net notices the closed connection and depending on which libcurl
+4. libcurl notices the closed connection and depending on which libcurl
    version is used the behaviour differs. In 8.6.0 or older, libcurl
    opens a new connection and retries the request. In 8.7.0 or newer it
    does not retry it at all.
@@ -18,8 +18,8 @@ net._http_response error_msg field on newer libcurl versions.
 
 We use this custom server implementation and not nginx to make this race
 deterministic in our test setup. This server responds to `answers_per_connection`
-correctly before closing the connection on the next request. A real server
-normally does this when its idle keep-alive timeout fires, but that is hard
+correctly before closing the connection on the next request. An L4 load balancer 
+or proxy does this when it drops an idle connection, but that is hard
 to rely on in a test.
 """
 
@@ -76,6 +76,9 @@ class StaleConnectionServer:
         threading.Thread(target=self._accept, daemon=True).start()
 
     def url(self, path: str = "/") -> str:
+        """
+        Return the h2c url to which the client sends its requests
+        """
         return f"http://h2c.localhost:{self.port}{path}"
 
     def close(self) -> None:
@@ -115,15 +118,15 @@ class StaleConnectionServer:
             # Otherwise we send an empty settings frame.
             client.sendall(frame(SETTINGS, 0, 0))
 
-            # Now we start to read frames and responding
+            # Now we start to read frames and respond
             while True:
                 # The first nine octets are the frame header
                 header = _recv_exact(client, 9)
-                # The fist three octets of the header are length in big-endian format
+                # The first three octets of the header are length in big-endian format
                 length = int.from_bytes(header[:3], "big")
                 # Next two octets: frame type and flags
                 frame_type, flags = header[3], header[4]
-                # Next octet is stream id in big-endian format
+                # Next four octets is stream id in big-endian format
                 # Only 31 bits are used hence the & with 0x7FFFFFFF
                 stream_id = int.from_bytes(header[5:9], "big") & 0x7FFFFFFF
                 # The frame's payload
@@ -160,7 +163,7 @@ class StaleConnectionServer:
 
 def _close_without_answering(client: socket.socket) -> None:
     """
-    Mimic a server closing an idle connection. Send a FIN after reading the request
+    Mimic a load balancer closing an idle connection. Send a FIN after reading the request
     and then drain the socket until the client closes. This exact sequence is important
     to hit the libcurl's code which handle connection close during the race condition. A
     TCP RST would make libcurl retry the request, hence we avoid that.
