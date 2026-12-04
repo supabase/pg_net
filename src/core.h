@@ -6,21 +6,6 @@
 // pg_net.max_timeout_ms
 extern int guc_max_timeout_ms;
 
-// Which requests are retried when the server closes a reused connection before responding
-typedef enum {
-  RETRY_POLICY_OFF,
-  RETRY_POLICY_IDEMPOTENT, // GET, DELETE, and requests with an Idempotency-Key header
-  RETRY_POLICY_ALWAYS,
-} RetryPolicy;
-
-#define DEFAULT_MAX_RETRIES 1
-#define MAX_MAX_RETRIES 10
-
-// pg_net.retry_policy
-extern int guc_retry_policy;
-// pg_net.max_retries
-extern int guc_max_retries;
-
 typedef enum {
   WS_NOT_YET = 1,
   WS_RUNNING,
@@ -60,9 +45,6 @@ typedef struct {
   char              *method;
   CURL              *ez_handle;
   char              *rejected_reason; // set when the request must not be sent
-  int                retries;         // times the request was sent again on a new connection
-  long               elapsed_ms;      // time used by failed attempts, retries share the timeout
-  char *retry_note; // why a failure on a reused connection wasn't retried, added to error_msg
 } CurlHandle;
 
 uint64 delete_expired_responses(char *ttl, int batch_size);
@@ -74,9 +56,6 @@ RequestQueueRow get_request_queue_row(HeapTuple spi_tupval, TupleDesc spi_tupdes
 void set_curl_mhandle(CURLM *curl_mhandle);
 
 void insert_response(CurlHandle *handle, CURLcode curl_return_code);
-
-bool should_retry(CurlHandle *handle, CURLcode curl_return_code);
-void prepare_retry(CurlHandle *handle);
 void insert_rejected_response(CurlHandle *handle);
 
 void init_curl_handle(CurlHandle *handle, RequestQueueRow row);

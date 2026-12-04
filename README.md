@@ -140,8 +140,6 @@ The extension creates the following configurable variables:
 3. **pg_net.database_name** _(default: 'postgres')_: A string that defines which database the extension is applied to
 4. **pg_net.username** _(default: NULL)_: A string that defines which user will the background worker be connected with. If not set (`NULL`), it will assume the bootstrap user.
 5. **pg_net.max_timeout_ms** _(default: 600000)_: An integer that bounds the `timeout_milliseconds` of a request. A request with a timeout outside `1..pg_net.max_timeout_ms` is not sent and gets an `ERROR` response saying so, so every request has a finite lifetime and a single request can't block the others. Only superusers can change it.
-6. **pg_net.retry_policy** _(default: idempotent)_: Which requests are retried when the server closes a reused connection before responding, see [Automatic retries](#automatic-retries). `off` retries none, `idempotent` retries `GET`, `DELETE` and requests with an `Idempotency-Key` header, `always` retries every request, which can deliver a `POST` twice.
-7. **pg_net.max_retries** _(default: 1)_: How many times such a request is retried, from 0 to 10. 0 turns retries off.
 
 All these variables can be viewed with the following commands:
 ```sql
@@ -150,8 +148,6 @@ show pg_net.ttl;
 show pg_net.database_name;
 show pg_net.username;
 show pg_net.max_timeout_ms;
-show pg_net.retry_policy;
-show pg_net.max_retries;
 ```
 
 You can change these by editing the `postgresql.conf` file (find it with `SHOW config_file;`) or with `ALTER SYSTEM`:
@@ -438,31 +434,6 @@ SELECT cron.schedule(
 	$$
 );
 ```
-
-## Automatic retries
-
-pg_net keeps connections open between requests and reuses them. A server can close an idle connection just as pg_net sends the next request on it, for example when its keep-alive timeout fires. No client can avoid this race. Over HTTP/2 with libcurl 8.7.0 or later, the request then fails with `Error in the HTTP2 framing layer`.
-
-pg_net sends such a request again on a new connection when all of these hold:
-
-- the request was sent on a reused connection and no part of a response arrived
-- `pg_net.retry_policy` allows it: with the default `idempotent`, the request is a `GET` or `DELETE`, or has an `Idempotency-Key` header
-- it has been retried fewer than `pg_net.max_retries` times
-- its `timeout_milliseconds` hasn't run out. Retries share the request's timeout, they don't extend it.
-
-The server may have processed the request before it closed the connection, so a retry can deliver a request twice. That's why the default doesn't retry a `POST` unless it has an `Idempotency-Key` header, which lets the receiver detect the duplicate:
-
-```sql
-select net.http_post(
-    url := 'https://example.com/webhook',
-    body := '{"order": 42}'::jsonb,
-    headers := '{"Content-Type": "application/json", "Idempotency-Key": "order-42"}'::jsonb
-);
-```
-
-Set `pg_net.retry_policy` to `always` if your receivers handle duplicates. When a request isn't retried, its `error_msg` says why, e.g. `Error in the HTTP2 framing layer (the server closed a reused connection before responding; not retried: pg_net.retry_policy is off)`. Every retry, and every such request that wasn't retried, is also logged at `LOG` level.
-
-Over HTTP/1.1, and with libcurl before 8.7.0, libcurl itself sends such a request again once, whatever the method, before pg_net sees it fail.
 
 ## Retrying failed requests
 
