@@ -1,17 +1,10 @@
 """
-Retries of requests whose pooled connection was closed by the server just as it was reused.
+Tests for the race condition when the server closes an idle connection
+from the pool just as a new request is send by pg_net. Read the docstring
+in h2_server.py to read the exact steps when the race condition occurs.
 
-pg_net keeps connections open between requests. A server can close an idle connection at the
-moment pg_net sends the next request on it. On HTTP/2, libcurl >= 8.7.0 then fails the request
-with "Error in the HTTP2 framing layer" (older libcurl retried it silently). pg_net retries such
-requests itself, whatever the method, like libcurl before 8.7.0 did.
-
-These tests use a cleartext HTTP/2 server (h2_server.py). pg_net only gets HTTP/2 through TLS
-unless it is started with PG_NET_TEST_H2C=1, which makes it use HTTP/2 over plain TCP, e.g.
-
-    PG_NET_TEST_H2C=1 xpg test
-
-Without it the tests are skipped.
+Tests in this file only run when PG_NET_TEST_H2C=1 is set, otherwise they
+are skipped.
 """
 
 import os
@@ -27,12 +20,6 @@ needs_h2c = pytest.mark.skipif(
     reason="needs Postgres started with PG_NET_TEST_H2C=1",
 )
 
-# With three sequential requests, the server answers request 1 on connection 1 and closes
-# connection 1 after reading request 2. If request 2 is retried, the retry gets connection 2 and
-# an answer, and the same happens again for request 3 on connection 2: 5 requests reach the
-# server. Without retries, request 2 fails and request 3 gets a new connection: 3 requests.
-RETRIED = 5
-
 
 @pytest.fixture
 def server():
@@ -43,27 +30,36 @@ def server():
 
 def send_sequentially(conn, requests):
     """
-    Sends the requests one at a time, waiting for each response before the next request, so
-    every request after the first is sent on the connection the previous one used. Returns
-    (status_code, error_msg) per request.
+    Sends the requests sequentially, waiting for previous response before sending the next.
+    Returns a list of (status_code, error_msg) tuples corresponding to the requests.
     """
     responses = []
     for query, params in requests:
         request_id = pg_http_request(conn, query, params)
-        status_code, error_msg, _ = wait_for_responses(conn, [request_id])[request_id]
+        status_code, error_msg, _ = wait_for_responses(conn, [request_id])[
+            request_id]
         responses.append((status_code, error_msg))
     return responses
 
 
 def get(server, i):
+    """
+    Send a get request to the stale connection server
+    """
     return "select net.http_get(%s)", (server.url(f"/r{i}"),)
 
 
 def delete(server, i):
+    """
+    Send a delete request to the stale connection server
+    """
     return "select net.http_delete(%s)", (server.url(f"/r{i}"),)
 
 
 def post(server, i):
+    """
+    Send a post request to the stale connection server
+    """
     return (
         "select net.http_post(%s, jsonb_build_object('i', %s))",
         (server.url(f"/r{i}"), i),
@@ -74,20 +70,32 @@ def post(server, i):
 @pytest.mark.parametrize("method", [get, delete, post], ids=["GET", "DELETE", "POST"])
 def test_request_on_closed_connection_is_retried(conn, server, method):
     """
-    Every method is retried on a new connection, a POST included, like libcurl did before
-    8.7.0. The server may have processed the first POST, so the receiver can see it twice.
+    We send three requests to the stale connection server with answers_per_connection
+    set to a default value of 1. Which means the following:
+
+    * The first request gets a 200 on the first connection.
+    * The second request gets a connection close, which is
+      then retried on a new connection.
+    * Same for the third request.
+
+    This makes a total of 3 connections and 5 requests including those
+    that were retried.
     """
+
     responses = send_sequentially(conn, [method(server, i) for i in range(3)])
 
     assert responses == [(200, None), (200, None), (200, None)]
-    assert server.requests == RETRIED
+    assert server.requests == 5
+    assert server.answered == 3
 
 
 @needs_h2c
 def test_failure_on_a_new_connection_is_not_retried(conn):
     """
-    Only failures on a reused connection are retried. If a brand-new connection is closed
-    before the response, retrying wouldn't help.
+    Send a request to a server which closes the connection immediately
+    and confirm that this request is not retried. Retrying is not helpful
+    in this case because a fresh connection was just created, which is not
+    the race condition we are trying to fix.
     """
     server = StaleConnectionServer(answers_per_connection=0)  # never answers
     try:
@@ -99,3 +107,4 @@ def test_failure_on_a_new_connection_is_not_retried(conn):
     assert error_msg is not None
     assert "reused connection" not in error_msg
     assert server.requests == 1
+    assert server.answered == 0

@@ -76,6 +76,9 @@ class StaleConnectionServer:
         threading.Thread(target=self._accept, daemon=True).start()
 
     def url(self, path: str = "/") -> str:
+        """
+        Return the h2c url to which the client sends its requests
+        """
         return f"http://h2c.localhost:{self.port}{path}"
 
     def close(self) -> None:
