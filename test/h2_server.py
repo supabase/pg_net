@@ -1,41 +1,55 @@
 """
-A minimal HTTP/2 server (cleartext "h2c" with prior knowledge) for tests, using only the
-standard library. pg_net has to be started with PG_NET_TEST_H2C=1 to talk to it,
-and only does so for URLs on h2c.localhost, which url() returns.
+A minimal HTTP/2 server which reproduces the following race condition:
 
-It reproduces a server closing a pooled connection just as the client reuses it: the first
-`answers_per_connection` requests on each connection get a `200`, and on the next request the
-server reads the whole request and then closes the connection without answering. A real server
-does this when its idle keep-alive timeout fires while a request is in flight.
+1. pg_net sends a request which establishes a new connection.
+2. After some time the server notices the idle connection and tries
+   to close it by sending a GOAWAY frame and a FIN message.
+3. In parallel with #2, pg_net tries to send another request by reusing
+   the connection established in #1 because we have connection pooling
+   enabled.
+4. pg_net notices the closed connection and depending on which libcurl
+   version is used the behaviour differs. In 8.6.0 or older, libcurl
+   opens a new connection and retries the request. In 8.7.0 or newer it
+   does not retry it at all.
 
-Doing it this way makes the race deterministic: the client reuses the connection because it is
-still open, and the close always happens after the request has been sent.
+This change in retry behaviour across versions is what causes customers
+to intermittently see the error "Error in the HTTP2 framing layer" in
+net._http_response error_msg field on newer libcurl versions.
 
-It only implements what libcurl needs for simple requests: the connection preface, SETTINGS and
-PING acknowledgements, and a `:status: 200` response with no body. It does not decode request
-headers, so it counts requests instead of recording their paths.
+We use this custom server implementation and not nginx to make this race
+deterministic in our test setup. This server responds to `answers_per_connection`
+correctly before closing the connection on the next request. A real server
+normally does this when its idle keep-alive timeout fires, but that is hard
+to rely on in a test.
 """
 
 import socket
 import threading
+from typing import Final
 
-PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+# The connection preface
+PREFACE: Final = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
-DATA = 0x0
-HEADERS = 0x1
-SETTINGS = 0x4
-PING = 0x6
-GOAWAY = 0x7
+# Frame types
+DATA: Final = 0x0
+HEADERS: Final = 0x1
+SETTINGS: Final = 0x4
+PING: Final = 0x6
+GOAWAY: Final = 0x7
 
-END_STREAM = 0x1
-ACK = 0x1
-END_HEADERS = 0x4
+# Flag bits
+END_STREAM: Final = 0x1
+ACK: Final = 0x1
+END_HEADERS: Final = 0x4
 
-# ":status: 200" is entry 8 of the HPACK static table, so the whole header block is one byte.
-STATUS_200 = b"\x88"
+# 200 Status code
+STATUS_200: Final = b"\x88"
 
 
-def frame(frame_type, flags, stream_id, payload=b""):
+def frame(frame_type: int, flags: int, stream_id: int, payload: bytes = b"") -> bytes:
+    """
+    Build a frame to send to the client
+    """
     return (
         len(payload).to_bytes(3, "big")
         + bytes([frame_type, flags])
@@ -45,92 +59,128 @@ def frame(frame_type, flags, stream_id, payload=b""):
 
 
 class StaleConnectionServer:
-    def __init__(self, answers_per_connection=1):
+    def __init__(self, answers_per_connection: int = 1) -> None:
+        """
+        Initialize with `answers_per_connection`. First `answers_per_connection`
+        requests will get a 200 response and the next request after that will
+        be closed without an answer to mimic the idle connection close.
+        """
         self.answers_per_connection = answers_per_connection
-        self.connections = 0  # TLS connections accepted
+        self.connections = 0  # client connections accepted
         self.requests = 0  # complete requests received, answered or not
         self.answered = 0  # requests answered with 200
         self._lock = threading.Lock()
 
-        self._listener = socket.create_server(("127.0.0.1", 0))
-        self.port = self._listener.getsockname()[1]
+        self._listener: socket.socket = socket.create_server(("127.0.0.1", 0))
+        self.port: int = self._listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
 
-    def url(self, path="/"):
+    def url(self, path: str = "/") -> str:
         return f"http://h2c.localhost:{self.port}{path}"
 
-    def close(self):
+    def close(self) -> None:
+        """
+        Close the listener so that no new connections will
+        be accepted by the server.
+        """
         self._listener.close()
 
-    def _accept(self):
+    def _accept(self) -> None:
+        """
+        Accept client connections and start a new thread to serve accepted
+        connections.
+        """
         while True:
             try:
-                raw, _ = self._listener.accept()
+                client, _ = self._listener.accept()
             except OSError:
                 return  # listener closed
-            threading.Thread(target=self._serve, args=(raw,), daemon=True).start()
+            threading.Thread(target=self._serve, args=(
+                client,), daemon=True).start()
 
-    def _serve(self, conn):
+    def _serve(self, client: socket.socket) -> None:
+        """
+        Serve a connected client
+        """
         with self._lock:
             self.connections += 1
 
         answered_here = 0
         try:
-            if _recv_exact(conn, len(PREFACE)) != PREFACE:
+            # If the client did not send a conection preface we terminate
+            # the connection because it's a protocol error.
+            if _recv_exact(client, len(PREFACE)) != PREFACE:
                 return
-            conn.sendall(frame(SETTINGS, 0, 0))
 
+            # Otherwise we send an empty settings frame.
+            client.sendall(frame(SETTINGS, 0, 0))
+
+            # Now we start to read frames and responding
             while True:
-                header = _recv_exact(conn, 9)
+                # The first nine octets are the frame header
+                header = _recv_exact(client, 9)
+                # The fist three octets of the header are length in big-endian format
                 length = int.from_bytes(header[:3], "big")
+                # Next two octets: frame type and flags
                 frame_type, flags = header[3], header[4]
+                # Next octet is stream id in big-endian format
+                # Only 31 bits are used hence the & with 0x7FFFFFFF
                 stream_id = int.from_bytes(header[5:9], "big") & 0x7FFFFFFF
-                payload = _recv_exact(conn, length)
+                # The frame's payload
+                payload = _recv_exact(client, length)
 
+                # Acknowledge the settings frame
                 if frame_type == SETTINGS and not flags & ACK:
-                    conn.sendall(frame(SETTINGS, ACK, 0))
+                    client.sendall(frame(SETTINGS, ACK, 0))
+                # Reply to the ping frame
                 elif frame_type == PING and not flags & ACK:
-                    conn.sendall(frame(PING, ACK, 0, payload))
+                    client.sendall(frame(PING, ACK, 0, payload))
+                # On GOAWAY we close the connection
                 elif frame_type == GOAWAY:
                     return
+                # Handle headers and data frames
                 elif frame_type in (HEADERS, DATA) and flags & END_STREAM:
-                    # the request is complete
                     with self._lock:
                         self.requests += 1
                     if answered_here >= self.answers_per_connection:
-                        _close_without_answering(conn)
+                        _close_without_answering(client)
                         return
                     answered_here += 1
                     with self._lock:
                         self.answered += 1
-                    conn.sendall(
-                        frame(HEADERS, END_HEADERS | END_STREAM, stream_id, STATUS_200)
+                    client.sendall(
+                        frame(HEADERS, END_HEADERS |
+                              END_STREAM, stream_id, STATUS_200)
                     )
         except (OSError, EOFError):
             pass
         finally:
-            conn.close()
+            client.close()
 
 
-def _close_without_answering(conn):
+def _close_without_answering(client: socket.socket) -> None:
     """
-    Closes the connection the way a server's idle timeout does: a FIN, after the request was
-    read. The server then drains until the client closes, so the close isn't turned into a
-    reset by unread data (e.g. a WINDOW_UPDATE frame), which libcurl retries by itself.
+    Mimic a server closing an idle connection. Send a FIN after reading the request
+    and then drain the socket until the client closes. This exact sequence is important
+    to hit the libcurl's code which handle connection close during the race condition. A
+    TCP RST would make libcurl retry the request, hence we avoid that.
     """
     try:
-        conn.settimeout(2)
-        conn.shutdown(socket.SHUT_WR)
-        while conn.recv(65536):
+        client.settimeout(2)
+        client.shutdown(socket.SHUT_WR)
+        while client.recv(65536):
             pass
     except OSError:
         pass
 
 
-def _recv_exact(conn, n):
+def _recv_exact(client: socket.socket, n: int) -> bytes:
+    """
+    Reads n bytes from the client socket into a buffer and returns it
+    """
     buf = b""
     while len(buf) < n:
-        chunk = conn.recv(n - len(buf))
+        chunk = client.recv(n - len(buf))
         if not chunk:
             raise EOFError
         buf += chunk
