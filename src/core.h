@@ -6,8 +6,9 @@
 // pg_net.max_timeout_ms
 extern int guc_max_timeout_ms;
 
-// How many times a request is retried when the server closes a reused connection before
-// responding. The same limit as libcurl's CONN_MAX_RETRIES, see lib/transfer.c.
+// The number of times a request will be retried by pg_net when a load balancer
+// closes a reused connection. Same as CONN_MAX_RETRIES in lib/transfer.c in
+// libcurl.
 #define MAX_RETRIES 5
 
 typedef enum {
@@ -49,8 +50,8 @@ typedef struct {
   char              *method;
   CURL              *ez_handle;
   char              *rejected_reason; // set when the request must not be sent
-  int                retries;         // times the request was sent again on a new connection
-  long               elapsed_ms;      // time used by failed attempts, retries share the timeout
+  int                retries;    // number of times request was retried due to a connection reset
+  long               elapsed_ms; // maximum time used by all retries
   char *retry_note; // why a failure on a reused connection wasn't retried, added to error_msg
 } CurlHandle;
 

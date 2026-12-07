@@ -43,7 +43,6 @@ static const size_t total_extension_tables       = 2;
 
 static char *guc_ttl;
 static int   guc_batch_size;
-
 static char *guc_database_name;
 static char *guc_username;
 
@@ -403,7 +402,9 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
           int      msgs_left = 0;
           while ((msg = curl_multi_info_read(curl_mhandle, &msgs_left))) {
             if (msg->msg == CURLMSG_DONE) {
-              // msg is no longer valid once its easy handle is removed
+              // msg returned by curl_multi_info_read is only valid before
+              // the call to curl_multi_remove_handle below, so make sure
+              // to never access it after that call.
               CURL       *ez_handle = msg->easy_handle;
               CURLcode    result    = msg->data.result;
               CurlHandle *handle    = NULL;
@@ -413,8 +414,11 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
                 EREPORT_MULTI(curl_multi_remove_handle(curl_mhandle, ez_handle));
                 prepare_retry(handle);
                 EREPORT_MULTI(curl_multi_add_handle(curl_mhandle, ez_handle));
-                // libcurl counts it from the next curl_multi_socket_action() call on, until then
-                // count it here so the loop keeps running
+                // Temporarily bump the running handles count to give this
+                // retry a chance to get the accurate value from the next
+                // call to curl_multi_socket_action. Without this bump the
+                // loop would end if it was the only running request and
+                // the response will not be inserted in the response table.
                 running_handles++;
               } else {
                 insert_response(handle, result);
