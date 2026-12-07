@@ -73,7 +73,8 @@ def send_sequentially(conn, requests):
     responses = []
     for query, params in requests:
         request_id = pg_http_request(conn, query, params)
-        status_code, error_msg, _ = wait_for_responses(conn, [request_id])[request_id]
+        status_code, error_msg, _ = wait_for_responses(conn, [request_id])[
+            request_id]
         responses.append((status_code, error_msg))
     return responses
 
@@ -118,4 +119,66 @@ def test_failure_on_a_new_connection_is_not_retried(conn):
     assert status_code is None
     assert error_msg is not None
     assert "reused connection" not in error_msg
-    assert len(server.requests) == 1
+    assert server.requests == 1
+    assert server.answered == 0
+
+
+# test_load_balancer_idle_close_is_retried: one port per idle timeout, see the stream block in
+# nix/nginx/conf/nginx.conf
+IDLE_LB_PORTS = range(8100, 8161)
+IDLE_LB_LOG = Path(__file__).parent.parent / "nix/nginx/logs/idle_lb.log"
+
+
+def lost_requests(log_offset: int) -> int:
+    """
+    Connections, logged since log_offset, on which pg_net sent bytes that never reached the
+    load balancer: requests sent just as the load balancer closed the connection.
+    """
+    if not IDLE_LB_LOG.exists():
+        return 0
+    with IDLE_LB_LOG.open() as log:
+        log.seek(log_offset)
+        lines = log.read().splitlines()
+    lost = 0
+    for line in lines:
+        _port, received, sent = line.split()
+        if int(received) > int(sent):
+            lost += 1
+    return lost
+
+
+@needs_h2c
+def test_load_balancer_idle_close_is_retried(conn):
+    """
+    Reproduces "Error in the HTTP2 framing layer" with nginx: an L4 load balancer closes a pooled
+    HTTP/2 connection for being idle just as pg_net sends a request on it. libcurl >= 8.7.0
+    fails such a request instead of retrying it, pg_net retries it.
+
+    Each round sends one request to every load balancer port and waits for the responses, so the
+    next round goes out after the worker's one second wait between batches. The ports close idle
+    connections after 1000 to 1060 ms, so on some of them the close and the next request meet.
+    Rounds continue until the race happened a few times, checked in the load balancer's log.
+    """
+    log_offset = IDLE_LB_LOG.stat().st_size if IDLE_LB_LOG.exists() else 0
+
+    failures = []
+    rounds = 0
+    while rounds < 30 and lost_requests(log_offset) < 3:
+        rounds += 1
+        ids = [
+            conn.execute(
+                "select net.http_get(%s)", (
+                    f"http://h2c.localhost:{port}/r{rounds}",)
+            ).fetchone()[0]
+            for port in IDLE_LB_PORTS
+        ]
+        conn.commit()  # one commit, one batch: every port gets its request at the same time
+        responses = wait_for_responses(conn, ids)
+        assert len(responses) == len(ids)
+        failures += [r for r in responses.values() if r[0] != 200]
+
+    print(
+        f"\n{rounds} rounds, {lost_requests(log_offset)} requests raced with the close")
+    assert failures == []
+    assert lost_requests(
+        log_offset) > 0, "the race never happened, nothing was tested"
