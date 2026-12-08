@@ -356,17 +356,25 @@ ALTER TABLE net.http_request_queue ENABLE ROW LEVEL SECURITY ;
 CREATE POLICY net_request_policy ON net.http_request_queue AS PERMISSIVE FOR all TO PUBLIC USING (CASE
                                                                                                     WHEN rolename = CAST('public' AS text)
                                                                                                       THEN TRUE
-                                                                                                    ELSE pg_has_role(CURRENT_USER
-                                                                                                                   , CAST(rolename AS name)
-                                                                                                                   , CAST('member' AS text))
-                                                                                                  END);
+                                                                                                    ELSE COALESCE(pg_has_role(CURRENT_USER
+                                                                                                                            , CAST(to_regrole(quote_ident(rolename)) AS oid)
+                                                                                                                            , CAST('member' AS text))
+                                                                                                                , FALSE)
+                                                                                                  END) WITH CHECK (CASE
+                                                                                                                     WHEN rolename = CAST('public' AS text)
+                                                                                                                       THEN TRUE
+                                                                                                                     ELSE pg_has_role(CURRENT_USER
+                                                                                                                                    , CAST(rolename AS name)
+                                                                                                                                    , CAST('member' AS text))
+                                                                                                                   END);
 
 CREATE POLICY net_response_policy ON net._http_response AS PERMISSIVE FOR all TO PUBLIC USING (CASE
                                                                                                  WHEN rolename = CAST('public' AS text)
                                                                                                    THEN TRUE
-                                                                                                 ELSE pg_has_role(CURRENT_USER
-                                                                                                                , CAST(rolename AS name)
-                                                                                                                , CAST('member' AS text))
+                                                                                                 ELSE COALESCE(pg_has_role(CURRENT_USER
+                                                                                                                         , CAST(to_regrole(quote_ident(rolename)) AS oid)
+                                                                                                                         , CAST('member' AS text))
+                                                                                                             , FALSE)
                                                                                                END);
 
 GRANT USAGE

@@ -147,3 +147,63 @@ def test_response_table_rolename_copied_and_hidden(sess, autocommit_sess) -> Non
     sess.commit()
     # let the worker finish its trailing poll so the next test sees a quiet worker
     wait_for_worker_state(autocommit_sess, "idle")
+
+def test_row_of_a_dropped_role_is_hidden(conn) -> None:
+    """A row that names a role which no longer exists must not make every scan fail"""
+    conn.execute("create role test_role;")
+    conn.execute("create user test_user;")
+    conn.execute(
+        "grant usage on schema net to test_user; grant select on net.http_request_queue, net._http_response to test_user;"
+    )
+    conn.execute("insert into net._http_response(id, rolename) values (1000, 'test_role');")
+    conn.execute(
+        """
+        insert into net.http_request_queue(id, method, url, headers, timeout_milliseconds, rolename)
+        values (1000, 'GET', 'http://localhost:8080', '{}'::jsonb, 5000, 'test_role');
+        """
+    )
+    conn.execute("drop role test_role;")
+
+    conn.execute("set role test_user;")
+    assert conn.execute("select count(*) from net._http_response where id = 1000;").fetchone()[0] == 0
+    assert conn.execute("select count(*) from net.http_request_queue where id = 1000;").fetchone()[0] == 0
+    conn.execute("reset role;")
+    # nothing was committed, so the roles and the two rows go away here
+    conn.rollback()
+
+
+def test_role_name_that_needs_quoting(conn) -> None:
+    """A member of a role with a mixed case name sees the rows of that role"""
+    conn.execute('create role "Test Role";')
+    conn.execute("create user test_user;")
+    conn.execute(
+        "grant usage on schema net to test_user; grant select on net.http_request_queue, net._http_response to test_user;"
+    )
+    conn.execute("insert into net._http_response(id, rolename) values (1000, 'Test Role');")
+
+    conn.execute("set role test_user;")
+    assert conn.execute("select count(*) from net._http_response where id = 1000;").fetchone()[0] == 0
+    conn.execute("reset role;")
+
+    conn.execute('grant "Test Role" to test_user;')
+    conn.execute("set role test_user;")
+    assert conn.execute("select count(*) from net._http_response where id = 1000;").fetchone()[0] == 1
+    conn.execute("reset role;")
+    conn.rollback()
+
+
+def test_queue_for_a_role_that_does_not_exist(conn) -> None:
+    """Queuing a request for a role that does not exist fails with the role error, not a policy error"""
+    conn.execute("create user test_user;")
+    conn.execute(
+        "grant usage on schema net to test_user; grant insert on net.http_request_queue to test_user; grant usage on sequence net.http_request_queue_id_seq to test_user;"
+    )
+    conn.execute("set role test_user;")
+    with pytest.raises(psycopg.errors.UndefinedObject, match='^role "no_such_role" does not exist$'):
+        conn.execute(
+            """
+            insert into net.http_request_queue(method, url, headers, timeout_milliseconds, rolename)
+            values ('GET', 'http://localhost:8080', '{}'::jsonb, 5000, 'no_such_role');
+            """
+        )
+    conn.rollback()
