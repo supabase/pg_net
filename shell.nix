@@ -15,8 +15,6 @@ in
       sha256 = xpgLock.narHash;
     }
   ),
-  pgVersion ? null,
-  cassert ? true,
 }:
 let
   nginxCustom = pkgs.callPackage ./nix/nginxCustom.nix { };
