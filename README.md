@@ -15,6 +15,7 @@ Requires libcurl >= 7.83. Compatible with PostgreSQL > = 14.
 - [Technical Explanation](#technical-explanation)
 - [Installation](#installation)
 - [Configuration](#extension-configuration)
+- [Extension Permissions](#extension-permissions)
 - [Requests API](#requests-api)
     - Monitoring requests
     - GET requests
@@ -190,7 +191,19 @@ grant usage on sequence net.http_request_queue_id_seq to <role>;
 grant select on net._http_response to <role>;
 ```
 
-The http functions run as the caller and stay callable by every role, so no function grants are needed. Only `net.worker_restart()` is restricted to the extension owner. If `pg_net.username` points the worker at a role that is not a superuser, that role needs select, insert and delete on both tables.
+The http functions run as the caller and stay callable by every role, so no function grants are needed. Only `net.worker_restart()` is restricted to the extension owner. If `pg_net.username` points the worker at a role that is not a superuser, that role needs select, insert and delete on both tables. It also needs `BYPASSRLS`, or it will not see requests queued with a `rolename` it is not a member of and never send them.
+
+# Extension Permissions
+
+pg_net makes use of 2 shared tables (_http_response and http_request_quque) to queue 
+requests and store responses. These 2 tables are protected by a row level security policy to allow preventing unwanted users from viewing data they should not have access to. The
+policy is based off of a `rolename` column present in both of these tables. This `rolename` column is settable by the rolename column of the 3 wrapper functions (`http_get`, 
+`http_delete`, and `http_post`). By default using any of these functions will result in 
+`public` being input into the rolename column. This will result in any using being able 
+to view your rows in these tables. If you are using sensitive data it is highly 
+recomended that a rolename is passed when using the 3 wrapper functions. If you enter 
+your own rolename here only your user will be able to view these values. If you enter
+a group name then any member of that group will be able to access those functions. 
 
 # Requests API
 
@@ -207,7 +220,9 @@ net.http_get(
     -- key/values to be included in request headers
     headers jsonb default '{}'::jsonb,
     -- the maximum number of milliseconds the request may take before being cancelled
-    timeout_milliseconds int default 5000
+    timeout_milliseconds int default 5000,
+    -- the role that should have access to the request/response data
+    rolename text default 'public'
 )
     -- request_id reference
     returns bigint
@@ -267,6 +282,9 @@ net.http_post(
     headers jsonb default '{"Content-Type": "application/json"}'::jsonb,
     -- the maximum number of milliseconds the request may take before being cancelled
     timeout_milliseconds int default 5000
+    -- the role that should have access to the request/response data
+    rolename text default 'public'
+
 )
     -- request_id reference
     returns bigint
@@ -341,6 +359,9 @@ net.http_delete(
     timeout_milliseconds int default 5000,
     -- body of the DELETE request
     body jsonb default null
+    -- the role that should have access to the request/response data
+    rolename text default 'public'
+
 )
     -- request_id reference
     returns bigint
