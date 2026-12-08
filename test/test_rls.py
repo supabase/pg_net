@@ -7,6 +7,9 @@ from common import collect_response_sync, http_request, wait_for_worker_state
 def test_queue_table_insert_default(conn) -> None:
     sql = "CREATE USER test_user;"
     conn.execute(sql)
+    # pg_net grants nothing to PUBLIC, the role needs its own grants to reach the tables
+    sql = "grant usage on schema net to test_user; grant select on net.http_request_queue, net._http_response to test_user;"
+    conn.execute(sql)
 
     sql = """
   insert into net.http_request_queue(method, url, headers, timeout_milliseconds)
@@ -30,6 +33,8 @@ def test_queue_table_insert_default(conn) -> None:
     assert len(response) == 1
     sql = "RESET ROLE;"
     response = conn.execute(sql)
+    sql = "DROP OWNED BY test_user;"
+    conn.execute(sql)
     sql = "DROP ROLE test_user;"
     conn.execute(sql)
     conn.commit()
@@ -39,6 +44,9 @@ def test_queue_table_insert_non_default(conn) -> None:
     sql = "CREATE role test_role;"
     conn.execute(sql)
     sql = "CREATE USER test_user;"
+    conn.execute(sql)
+    # pg_net grants nothing to PUBLIC, the role needs its own grants to reach the tables
+    sql = "grant usage on schema net to test_user; grant select on net.http_request_queue, net._http_response to test_user;"
     conn.execute(sql)
     sql = "GRANT test_role to test_user;"
     conn.execute(sql)
@@ -79,6 +87,8 @@ def test_queue_table_insert_non_default(conn) -> None:
     assert len(response) == 0
     sql = "RESET ROLE;"
     conn.execute(sql)
+    sql = "DROP OWNED BY test_user;"
+    conn.execute(sql)
     sql = "DROP ROLE test_user;"
     conn.execute(sql)
     sql = "DROP ROLE test_role;"
@@ -102,6 +112,8 @@ def test_response_table_rolename_copied_and_hidden(sess, autocommit_sess) -> Non
     """The worker copies rolename to the response and RLS hides it from non-members"""
     sess.execute(text("create role test_role;"))
     sess.execute(text("create user test_user;"))
+    # pg_net grants nothing to PUBLIC, the role needs its own grants to reach the tables
+    sess.execute(text("grant usage on schema net to test_user; grant select on net.http_request_queue, net._http_response to test_user;"))
     sess.commit()
 
     request_id = http_request(
@@ -142,6 +154,7 @@ def test_response_table_rolename_copied_and_hidden(sess, autocommit_sess) -> Non
     )
     sess.execute(text("reset role;"))
 
+    sess.execute(text("drop owned by test_user;"))
     sess.execute(text("drop role test_user;"))
     sess.execute(text("drop role test_role;"))
     sess.commit()

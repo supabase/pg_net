@@ -180,6 +180,27 @@ grant alter system on parameter pg_net.batch_size to <role>;
 
 To allow regular users to update `pg_net` settings.
 
+# Privileges
+
+pg_net grants nothing on its schema, tables and sequence by default. Only the extension owner, usually `postgres`, can use the `net` schema. To let another role send requests and read its responses:
+
+```sql
+grant usage on schema net to <role>;
+grant insert, select (id) on net.http_request_queue to <role>;
+grant usage on sequence net.http_request_queue_id_seq to <role>;
+grant select on net._http_response to <role>;
+```
+
+The http functions run as the caller and stay callable by every role, so no function grants are needed. Only `net.worker_restart()` is restricted to the extension owner. If `pg_net.username` points the worker at a role that is not a superuser, that role needs its own grants. Installing or updating to 1.0.0 grants them to the role `pg_net.username` names at that moment. For a role you point the worker at later:
+
+```sql
+grant usage on schema net to <worker role>;
+grant select, delete on net.http_request_queue to <worker role>;
+grant select, insert, delete on net._http_response to <worker role>;
+```
+
+The worker role also needs `BYPASSRLS`, or it will not see requests queued with a `rolename` it is not a member of and never send them.
+
 # Extension Permissions
 
 pg_net makes use of 2 shared tables (_http_response and http_request_quque) to queue 
