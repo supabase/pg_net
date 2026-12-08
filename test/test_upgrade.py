@@ -3,7 +3,14 @@ import subprocess
 import psycopg
 from sqlalchemy import text
 
-from common import collect_response_sync, http_request
+from common import (
+    collect_response_sync,
+    http_request,
+    pg_collect_response,
+    pg_http_request,
+    restart_worker,
+    wait_until,
+)
 
 OLD_VERSION = "0.21.0"
 
@@ -37,6 +44,50 @@ def test_upgrade_revokes_public(conn):
     ).fetchone()
     assert version != OLD_VERSION
     assert privileges_of(conn, "pre_existing") == (False, False, False, False)
+
+
+def test_upgrade_grants_the_worker_role(autocommit_sess):
+    """A worker role that is not a superuser keeps working through the upgrade"""
+
+    def worker_role_setting():
+        # pg_net.username is read when a connection starts
+        with psycopg.connect("dbname=postgres") as probe:
+            return probe.execute("show pg_net.username;").fetchone()[0]
+
+    try:
+        autocommit_sess.execute(text("alter system set pg_net.username to 'pre_existing'"))
+        autocommit_sess.execute(text("select pg_reload_conf()"))
+        wait_until(
+            worker_role_setting,
+            lambda role: role == "pre_existing",
+            description="new connections to see pg_net.username",
+        )
+
+        with psycopg.connect("dbname=postgres", autocommit=True) as conn:
+            conn.execute("drop extension if exists pg_net cascade;")
+            conn.execute(f"create extension pg_net version '{OLD_VERSION}';")
+            conn.execute("alter extension pg_net update;")
+            assert conn.execute(
+                """
+                select
+                    has_schema_privilege('pre_existing', 'net', 'usage'),
+                    has_table_privilege('pre_existing', 'net.http_request_queue', 'select, delete'),
+                    has_table_privilege('pre_existing', 'net._http_response', 'select, insert, delete');
+                """
+            ).fetchone() == (True, True, True)
+
+            restart_worker(autocommit_sess)
+            assert conn.execute(
+                "select usename from pg_stat_activity where backend_type ilike '%pg_net%';"
+            ).fetchone() == ("pre_existing",)
+
+            request_id = pg_http_request(conn, "select net.http_get('http://localhost:8080/anything');")
+            assert pg_collect_response(conn, request_id)["status"] == "SUCCESS"
+    finally:
+        autocommit_sess.execute(text("alter system reset pg_net.username"))
+        autocommit_sess.execute(text("select pg_reload_conf()"))
+        restart_worker(autocommit_sess)
+        autocommit_sess.execute(text("drop extension if exists pg_net cascade"))
 
 
 def test_old_dump_restores_with_new_grants():
