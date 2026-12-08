@@ -6,6 +6,9 @@
 // pg_net.max_timeout_ms
 extern int guc_max_timeout_ms;
 
+// pg_net.max_idle_conn_age
+extern int guc_max_idle_conn_age;
+
 typedef enum {
   WS_NOT_YET = 1,
   WS_RUNNING,
