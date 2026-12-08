@@ -90,6 +90,23 @@ on net.http_request_queue
 using (
        case
        when rolename OPERATOR(pg_catalog.=) 'public' then true
+       -- pg_has_role raises when the role does not exist, and one such row would make every scan
+       -- fail. to_regrole returns null for a role that is gone, so the row is hidden instead.
+       else coalesce(
+              pg_catalog.pg_has_role(
+                current_user,
+                pg_catalog.to_regrole(pg_catalog.quote_ident(rolename))::oid,
+                'member'
+              ),
+              false
+            )
+       end
+)
+-- Queuing a request for a role that does not exist still fails with the plain "role does not
+-- exist" error, so a typo in the role name is easy to spot.
+with check (
+       case
+       when rolename OPERATOR(pg_catalog.=) 'public' then true
        else pg_catalog.pg_has_role(current_user, rolename, 'member')
        end
 );
@@ -99,7 +116,16 @@ on net._http_response
 using (
        case
        when rolename OPERATOR(pg_catalog.=) 'public' then true
-       else pg_catalog.pg_has_role(current_user, rolename, 'member')
+       -- pg_has_role raises when the role does not exist, and one such row would make every scan
+       -- fail. to_regrole returns null for a role that is gone, so the row is hidden instead.
+       else coalesce(
+              pg_catalog.pg_has_role(
+                current_user,
+                pg_catalog.to_regrole(pg_catalog.quote_ident(rolename))::oid,
+                'member'
+              ),
+              false
+            )
        end
 );
 
