@@ -51,7 +51,7 @@ typedef struct {
   CURL              *ez_handle;
   char              *rejected_reason; // set when the request must not be sent
   int                retries;    // number of times request was retried due to a connection reset
-  long               elapsed_ms; // maximum time used by all retries
+  long               elapsed_ms; // total time spent by all retries
   char *retry_note; // why a failure on a reused connection wasn't retried, added to error_msg
 } CurlHandle;
 
