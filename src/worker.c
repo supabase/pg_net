@@ -420,6 +420,9 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
                 // loop would end if it was the only running request and
                 // the response will not be inserted in the response table.
                 running_handles++;
+
+                elog(DEBUG1, "Retrying due to stale-connection race. Retry no. %d",
+                     handle->retries);
               } else {
                 insert_response(handle, result);
               }
