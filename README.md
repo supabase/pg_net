@@ -548,6 +548,10 @@ RETURNING *;
 
 The above function can be called using cron jobs or manually to retry failed requests. It may also be beneficial to clean the request_tracker table in the process.
 
+### Automatic Retries
+
+A race condition can occur when pg_net tries to use an idle connection from its connection pool to send a new request if the server closes the connection at the same time. In this case pg_net will retry the request on a new connection upto 5 times if it did not receive any response bytes. Since pg_net doesn't know whether the server closed the connection before or after processing the request, such retries might lead to duplicate requests.
+
 # Contributing
 
 Checkout the [Contributing](CONTRIBUTING.md) page to learn more about adding to the project.
