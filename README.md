@@ -140,6 +140,7 @@ The extension creates the following configurable variables:
 3. **pg_net.database_name** _(default: 'postgres')_: A string that defines which database the extension is applied to
 4. **pg_net.username** _(default: NULL)_: A string that defines which user will the background worker be connected with. If not set (`NULL`), it will assume the bootstrap user.
 5. **pg_net.max_timeout_ms** _(default: 600000)_: An integer that bounds the `timeout_milliseconds` of a request. A request with a timeout outside `1..pg_net.max_timeout_ms` is not sent and gets an `ERROR` response saying so, so every request has a finite lifetime and a single request can't block the others. Only superusers can change it.
+6. **pg_net.max_idle_conn_age** _(default: 118 seconds)_: Time after which pg_net will close an idle connection. It is useful to set this to a value below the origin server or any intermediary proxies or load balancers' idle connection timeout value to avoid a race condition in which pg_net tries to use this connection at the same time as the server closes it. Lowering it should drastically reduce the chances of this race. Requires a configuration reload to take effect.
 
 All these variables can be viewed with the following commands:
 ```sql
