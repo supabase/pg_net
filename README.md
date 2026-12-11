@@ -140,7 +140,7 @@ The extension creates the following configurable variables:
 3. **pg_net.database_name** _(default: 'postgres')_: A string that defines which database the extension is applied to
 4. **pg_net.username** _(default: NULL)_: A string that defines which user will the background worker be connected with. If not set (`NULL`), it will assume the bootstrap user.
 5. **pg_net.max_timeout_ms** _(default: 600000)_: An integer that bounds the `timeout_milliseconds` of a request. A request with a timeout outside `1..pg_net.max_timeout_ms` is not sent and gets an `ERROR` response saying so, so every request has a finite lifetime and a single request can't block the others. Only superusers can change it.
-6. **pg_net.max_idle_conn_age** _(default: 118 seconds): Time after which pg_net will close an idle connection. It is useful to set this to a value below the origin server or any intermediary proxies or load balancers' idle connection timeout value to avoid a race condition in which pg_net tries to use this connection at the same time as the server closes it. If pg_net detects this race, it retries the request on a new connection if it hasn't received any response bytes. This retry can lead to duplicate requests to the server. Lowering it should drastically reduce the chances of this race. Requires a configuration reload to take effect.
+6. **pg_net.max_idle_conn_age** _(default: 118 seconds): Time after which pg_net will close an idle connection. It is useful to set this to a value below the origin server or any intermediary proxies or load balancers' idle connection timeout value to avoid a race condition in which pg_net tries to use this connection at the same time as the server closes it. Lowering it should drastically reduce the chances of this race. Requires a configuration reload to take effect.
 
 All these variables can be viewed with the following commands:
 ```sql
@@ -548,10 +548,6 @@ RETURNING *;
 ```
 
 The above function can be called using cron jobs or manually to retry failed requests. It may also be beneficial to clean the request_tracker table in the process.
-
-### Automatic Retries
-
-A race condition can occur when pg_net tries to use an idle connection from its connection pool to send a new request if the server closes the connection at the same time. In this case pg_net will retry the request on a new connection upto 5 times if it did not receive any response bytes. Since pg_net doesn't know whether the server closed the connection before or after processing the request, such retries might lead to duplicate requests. To narrow the chances of this race, reduce the GUC `pg_net.max_idle_conn_age` to a value lower than the origin server or any intermediaries like proxies or load balancers' idle connection timeout values. Setting a lower value doesn't completely eliminate the race, for example if the server crashes, so consider making your requests idempotent.
 
 # Contributing
 
