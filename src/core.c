@@ -69,7 +69,7 @@ static struct curl_slist *pg_text_array_to_slist(ArrayType *array, struct curl_s
 }
 
 int guc_max_timeout_ms = DEFAULT_MAX_TIMEOUT_MS;
-int guc_max_idle_conn_age = 118; // libcurl's default for CURLOPT_MAXAGE_CONN
+int guc_max_idle_conn_age = DEFAULT_MAX_IDLE_CONN_AGE;
 
 void init_curl_handle(CurlHandle *handle, RequestQueueRow row) {
   handle->id        = row.id;
