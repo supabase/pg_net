@@ -579,7 +579,7 @@ void _PG_init(void) {
   DefineCustomIntVariable(
       "pg_net.max_idle_conn_age",
       "max idle time in seconds a pooled connection stays eligible for reuse", NULL,
-      &guc_max_idle_conn_age, 118, 1, PG_INT32_MAX, PGC_SIGHUP, GUC_UNIT_S, NULL, NULL, NULL);
+      &guc_max_idle_conn_age, DEFAULT_MAX_IDLE_CONN_AGE, 1, PG_INT32_MAX, PGC_SIGHUP, GUC_UNIT_S, NULL, NULL, NULL);
 
   DefineCustomStringVariable("pg_net.database_name", "Database where the worker will connect to",
                              NULL, &guc_database_name, "postgres", PGC_SU_BACKEND, 0, NULL, NULL,

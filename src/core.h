@@ -2,6 +2,8 @@
 #define CORE_H
 
 #define DEFAULT_MAX_TIMEOUT_MS 600000
+// seconds, same as libcurl's default for CURLOPT_MAXAGE_CONN
+#define DEFAULT_MAX_IDLE_CONN_AGE 118
 
 // pg_net.max_timeout_ms
 extern int guc_max_timeout_ms;
