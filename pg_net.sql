@@ -277,6 +277,16 @@ $$;
 
 ALTER FUNCTION net.http_post (url text, body jsonb, params jsonb, headers jsonb, timeout_milliseconds integer) OWNER TO postgres;
 
+CREATE FUNCTION net.stats()
+RETURNS jsonb
+LANGUAGE c AS '$libdir/pg_net'
+            , 'stats_fn';
+
+ALTER FUNCTION net.stats () OWNER TO postgres;
+
+COMMENT ON FUNCTION net.stats ()
+  IS 'returns the pg_net SLI counters (same JSON as the pg_net.stats setting)';
+
 CREATE FUNCTION net.wait_until_running()
 RETURNS void
 LANGUAGE c AS '$libdir/pg_net'
@@ -321,6 +331,7 @@ CREATE UNLOGGED TABLE net.http_request_queue (
   , headers jsonb
   , body bytea
   , timeout_milliseconds integer NOT NULL
+  , created timestamp with time zone DEFAULT clock_timestamp()
 );
 
 ALTER TABLE net.http_request_queue OWNER TO postgres;
@@ -344,6 +355,10 @@ CREATE INDEX _http_response_created_idx
 GRANT USAGE
   ON SCHEMA net
   TO PUBLIC;
+
+REVOKE ALL PRIVILEGES
+  ON FUNCTION net.stats ()
+  FROM PUBLIC;
 
 GRANT ALL PRIVILEGES
   ON TABLE net._http_response
