@@ -377,18 +377,6 @@ CREATE POLICY net_response_policy ON net._http_response AS PERMISSIVE FOR all TO
                                                                                                              , FALSE)
                                                                                                END);
 
-GRANT USAGE
-  ON SCHEMA net
-  TO PUBLIC;
-
-GRANT ALL PRIVILEGES
-  ON TABLE net._http_response
-  TO PUBLIC;
-
-GRANT ALL PRIVILEGES
-  ON TABLE net.http_request_queue
-  TO PUBLIC;
-
-GRANT ALL PRIVILEGES
-  ON SEQUENCE net.http_request_queue_id_seq
-  TO PUBLIC
+REVOKE ALL PRIVILEGES
+  ON FUNCTION net.worker_restart ()
+  FROM PUBLIC
