@@ -33,7 +33,7 @@ else
 endif
 
 EXTENSION = pg_net
-EXTVERSION = 0.20.6
+EXTVERSION = 0.20.7
 
 DATA = $(wildcard sql/*--*.sql)
 

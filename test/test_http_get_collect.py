@@ -187,3 +187,31 @@ def test_http_get_null_headers(sess):
 
     assert response is not None
     assert response["body"] == "Hello world\n"
+
+
+def test_collect_missing_request_sync(conn):
+    conn.execute("set local statement_timeout = '2s'")
+    result = conn.execute(
+        "select * from net.http_collect_response(-1, async := false)"
+    ).fetchone()
+    assert result == ("ERROR", "request matching request_id not found", None)
+
+
+def test_collect_slow_then_removed_response_sync(conn):
+    (request_id,) = conn.execute(
+        "select net.http_get('http://localhost:8080/pathological?status=200&delay=1')"
+    ).fetchone()
+    conn.commit()
+    conn.execute("set local statement_timeout = '10s'")
+    collect = "select * from net.http_collect_response(%s, async := false)"
+    result = conn.execute(collect, (request_id,)).fetchone()
+    assert result[:2] == ("SUCCESS", "ok")
+
+    # Recreate the state after the TTL worker removes the completed response.
+    conn.execute("delete from net._http_response where id = %s", (request_id,))
+    conn.execute("set local statement_timeout = '2s'")
+    assert conn.execute(collect, (request_id,)).fetchone() == (
+        "ERROR",
+        "request matching request_id not found",
+        None,
+    )
