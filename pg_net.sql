@@ -31,21 +31,22 @@ RETURNS boolean
 LANGUAGE plpgsql
 AS $$
 declare
-    rec net._http_response;
+    ready boolean;
+    queued boolean;
 begin
-    while rec is null loop
-        select *
-        into rec
-        from net._http_response
-        where id = request_id;
+    loop
+        -- The worker deletes the request and stores its response in one transaction.
+        -- Check both tables in the same snapshot across that transition.
+        select exists (select 1 from net._http_response where id = request_id),
+               exists (select 1 from net.http_request_queue where id = request_id)
+        into ready, queued;
 
-        if rec is null then
-            -- Wait 50 ms before checking again
-            perform pg_sleep(0.05);
+        if ready or not queued then
+            return ready;
         end if;
-    end loop;
 
-    return true;
+        perform pg_sleep(0.05);
+    end loop;
 end;
 $$;
 
