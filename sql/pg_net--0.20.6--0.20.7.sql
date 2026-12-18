@@ -1,8 +1,5 @@
 create or replace function net._await_response(request_id bigint)
 returns boolean
-volatile
-parallel safe
-strict
 language plpgsql
 as $$
 declare
