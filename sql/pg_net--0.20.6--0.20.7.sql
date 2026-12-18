@@ -13,11 +13,10 @@ begin
                exists (select 1 from net.http_request_queue where id = request_id)
         into ready, queued;
 
-        if ready or not queued then
-            return ready;
-        end if;
-
+        exit when ready or not queued;
         perform pg_sleep(0.05);
     end loop;
+
+    return ready;
 end;
 $$;
