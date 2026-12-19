@@ -60,3 +60,22 @@ def test_http_headers_override_user_agent(sess):
     assert response is not None
     assert "user-agent: my-app/1.0" in response["body"]
     assert "pg_net/" not in response["body"]
+
+
+def test_http_post_null_headers_keeps_content_type(sess):
+    """Check that NULL headers still queue the request with a Content-Type"""
+    request_id = sess.execute(
+        text(
+            """
+        select net.http_post(url:='http://localhost:8080/post', headers:=null);
+    """
+        )
+    ).scalar_one()
+
+    headers = sess.execute(
+        text("select headers from net.http_request_queue where id = :id"),
+        {"id": request_id},
+    ).scalar_one()
+
+    assert headers == {"Content-Type": "application/json"}
+

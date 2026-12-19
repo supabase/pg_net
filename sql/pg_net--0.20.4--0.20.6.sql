@@ -77,4 +77,63 @@ $$;
 -- as apart of release v0.5
 alter table net._http_response alter column id drop not null;
 
+-- keep the Content-Type header when headers is NULL
+create or replace function net.http_post(url text
+                            , body jsonb = CAST('{}' AS jsonb)
+                            , params jsonb = CAST('{}' AS jsonb)
+                            , headers jsonb = CAST('{"Content-Type": "application/json"}' AS jsonb)
+                            , timeout_milliseconds integer = 5000)
+RETURNS bigint
+LANGUAGE plpgsql
+AS $$
+declare
+    request_id bigint;
+    params_array text[];
+    content_type text;
+begin
 
+    -- Exctract the content_type from headers
+    select
+        header_value into content_type
+    from
+        jsonb_each_text(coalesce(headers, '{}'::jsonb)) r(header_name, header_value)
+    where
+        lower(header_name) = 'content-type'
+    limit
+        1;
+
+    -- If the user provided new headers and omitted the content type
+    -- add it back in automatically
+    if content_type is null then
+        select coalesce(headers, '{}'::jsonb) || '{"Content-Type": "application/json"}'::jsonb into headers;
+    end if;
+
+    -- Confirm that the content-type is set as "application/json"
+    if content_type <> 'application/json' then
+        raise exception 'Content-Type header must be "application/json"';
+    end if;
+
+    select
+        coalesce(array_agg(net._urlencode_string(key) || '=' || net._urlencode_string(value)), '{}')
+    into
+        params_array
+    from
+        jsonb_each_text(params);
+
+    -- Add to the request queue
+    insert into net.http_request_queue(method, url, headers, body, timeout_milliseconds)
+    values (
+        'POST',
+        net._encode_url_with_params_array(url, params_array),
+        headers,
+        convert_to(body::text, 'UTF8'),
+        timeout_milliseconds
+    )
+    returning id
+    into request_id;
+
+    perform net.wake();
+
+    return request_id;
+end
+$$;
